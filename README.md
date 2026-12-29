@@ -91,7 +91,17 @@ For up to 1 million tokens, use `--max-context 1048576 --hicache-gb 10` and turn
 
 ## Experimental: taking turns
 
-`experimental/10-taking-turns.patch` lets a short question cut in on a long one. `apply.sh` leaves it out. Add it before building with `git apply` in the 1CatRT folder, and run with `ONECAT_TAKE_TURNS=1` and `--max-concurrency 2`. In a 5-minute test with 20 simulated people, questions usually started after 0.6 s instead of 4.3 s, but the longest wait for a new document grew from 32 s to 64 s, and a long answer could pause for up to 18 s. It isn't in daily use.
+`experimental/10-taking-turns.patch` lets a short question cut in on a long one. `apply.sh` leaves it out. Add it before building with `git apply` in the 1CatRT folder, and run with `ONECAT_TAKE_TURNS=1` and `--max-concurrency 2`. In a 5-minute test with 20 simulated people, questions usually started after 0.6 s instead of 4.3 s, but the longest wait for a new document grew from 32 s to 64 s, and a long answer could pause for up to 18 s.
+
+## How to help
+
+Testing and review are what these patches need most. You don't have to be a programmer to test.
+
+- **Try it and say how it went**, good or bad, in a [new issue](https://github.com/jamaljack123/1catrt-v100-patches/issues/new). Name your card, the model, the start command, and the times with and without the patches. Leave out anything private from your chats.
+- **Pick an [open task](https://github.com/jamaljack123/1catrt-v100-patches/issues).** Leave a comment there first, so two people don't do the same work.
+- **Send a pull request.** Say what you ran and what came out, and whether AI helped. Your change is shared under the same license as the rest.
+
+Problems that also happen on the official 1CatRT without these patches belong [there](https://github.com/1CatAI/1CatRT/issues).
 
 ## Credits
 
