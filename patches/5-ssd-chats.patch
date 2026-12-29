@@ -1,0 +1,2046 @@
+diff --git a/crates/onecat-engine/src/engine/chat_disk.rs b/crates/onecat-engine/src/engine/chat_disk.rs
+new file mode 100644
+index 0000000..b45a569
+--- /dev/null
++++ b/crates/onecat-engine/src/engine/chat_disk.rs
+@@ -0,0 +1,533 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! Saved chats in ordinary files, so a chat comes back after it left memory or 1Cat restarted.
++//!
++//! `blocks.bin` holds one KV block per slot, `states.bin` one recurrent state per slot and
++//! `index.log` says which prefix hash each slot holds, with a checksum of its bytes. Nothing is
++//! synced: a write cut short by a crash or power loss fails its checksum and counts as not saved.
++
++use std::collections::HashMap;
++use std::fs::{DirBuilder, File, OpenOptions};
++use std::io::{Read, Write};
++use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::mpsc::{SyncSender, sync_channel};
++use std::thread::JoinHandle;
++use std::time::Instant;
++
++use anyhow::{Context, Result, bail};
++use parking_lot::{Condvar, Mutex};
++use tracing::{info, warn};
++
++const RECORD_BYTES: usize = 40;
++/// Batches that may wait for the writer before saving waits for the drive.
++const WRITE_QUEUE: usize = 8;
++const READ_THREADS: usize = 16;
++const READ_BYTES: usize = 1 << 20;
++const CHECK_THREADS: usize = 4;
++/// Saving stops when the drive has less than this left.
++const KEEP_FREE_BYTES: u64 = 15 << 30;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[repr(u64)]
++enum Kind {
++    Block = 1,
++    State = 2,
++    StateGone = 3,
++}
++
++/// What a slot holds: the prefix hash and the checksum of the bytes.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Held {
++    hash: u64,
++    sum: u64,
++}
++
++/// Fast 64-bit checksum, seeded with the prefix hash so bytes of another chat never pass.
++fn checksum(hash: u64, bytes: &[u8]) -> u64 {
++    const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
++    let mix = |lane: u64, word: u64| (lane ^ word).wrapping_mul(MUL).rotate_left(29);
++    let mut lanes = [hash, hash ^ 1, hash ^ 2, hash ^ 3];
++    let (chunks, rest) = bytes.as_chunks::<32>();
++    for chunk in chunks {
++        let (words, _) = chunk.as_chunks::<8>();
++        for (lane, word) in lanes.iter_mut().zip(words) {
++            *lane = mix(*lane, u64::from_le_bytes(*word));
++        }
++    }
++    let tail = rest.iter().fold(bytes.len() as u64, |h, &b| mix(h, b.into()));
++    let sum = lanes.into_iter().fold(tail, mix);
++    sum ^ (sum >> 32)
++}
++
++fn encode(kind: Kind, slot: usize, held: Held) -> [u8; RECORD_BYTES] {
++    let mut out = [0u8; RECORD_BYTES];
++    let words = [kind as u64, slot as u64, held.hash, held.sum];
++    for (to, word) in out.chunks_exact_mut(8).zip(words) {
++        to.copy_from_slice(&word.to_le_bytes());
++    }
++    let sum = checksum(0, &out[..32]);
++    out[32..].copy_from_slice(&sum.to_le_bytes());
++    out
++}
++
++fn decode(raw: &[u8; RECORD_BYTES]) -> Option<(Kind, usize, Held)> {
++    let (words, _) = raw.as_chunks::<8>();
++    let [kind, slot, hash, sum, check] = [0, 1, 2, 3, 4].map(|i| u64::from_le_bytes(words[i]));
++    let kind = match kind {
++        1 => Kind::Block,
++        2 => Kind::State,
++        3 => Kind::StateGone,
++        _ => return None,
++    };
++    (check == checksum(0, &raw[..32])).then_some((kind, slot as usize, Held { hash, sum }))
++}
++
++/// Which slot holds what. `blocks` is in the order of saving, oldest first.
++#[derive(Default)]
++struct Index {
++    blocks: HashMap<usize, Held>,
++    states: HashMap<usize, Held>,
++    order: Vec<usize>,
++}
++
++impl Index {
++    fn apply(&mut self, kind: Kind, slot: usize, held: Held) {
++        match kind {
++            Kind::Block => {
++                self.blocks.insert(slot, held);
++                self.order.push(slot);
++            }
++            Kind::State => {
++                self.states.insert(slot, held);
++            }
++            Kind::StateGone => {
++                self.states.remove(&slot);
++            }
++        }
++    }
++
++    fn read(path: &Path) -> Result<Self> {
++        let mut raw = Vec::new();
++        match File::open(path) {
++            Ok(mut f) => f.read_to_end(&mut raw)?,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
++            Err(e) => return Err(e.into()),
++        };
++        let mut index = Self::default();
++        // A record cut short ends the log.
++        for (kind, slot, held) in raw.as_chunks().0.iter().map_while(decode) {
++            index.apply(kind, slot, held);
++        }
++        index.tidy();
++        Ok(index)
++    }
++
++    /// One entry per slot in `order`, and only the newest slot of a hash.
++    fn tidy(&mut self) {
++        let mut seen = std::collections::HashSet::new();
++        let mut hashes = std::collections::HashSet::new();
++        self.order.reverse();
++        self.order.retain(|slot| {
++            seen.insert(*slot) && self.blocks.get(slot).is_some_and(|h| hashes.insert(h.hash))
++        });
++        self.order.reverse();
++        let kept: std::collections::HashSet<usize> = self.order.iter().copied().collect();
++        self.blocks.retain(|slot, _| kept.contains(slot));
++        self.states.retain(|_, held| hashes.contains(&held.hash));
++    }
++
++    /// The log rewritten without superseded records.
++    fn write_new(&self, path: &Path) -> Result<File> {
++        let mut raw = Vec::with_capacity((self.order.len() + self.states.len()) * RECORD_BYTES);
++        for slot in &self.order {
++            raw.extend(encode(Kind::Block, *slot, self.blocks[slot]));
++        }
++        for (slot, held) in &self.states {
++            raw.extend(encode(Kind::State, *slot, *held));
++        }
++        let fresh = path.with_extension("new");
++        let mut file = private_file().truncate(true).open(&fresh)?;
++        file.write_all(&raw)?;
++        std::fs::rename(&fresh, path)?;
++        Ok(file)
++    }
++
++    fn state_slot(&self, hash: u64) -> Option<usize> {
++        self.states
++            .iter()
++            .find_map(|(&slot, held)| (held.hash == hash).then_some(slot))
++    }
++}
++
++fn private_file() -> OpenOptions {
++    let mut opts = OpenOptions::new();
++    opts.read(true).write(true).create(true).mode(0o600);
++    opts
++}
++
++enum Job {
++    Blocks(Vec<(usize, u64)>, Vec<u8>),
++    State(u64, Vec<u8>),
++    DropState(u64),
++}
++
++struct Shared {
++    dir: PathBuf,
++    block_bytes: usize,
++    state_bytes: usize,
++    max_states: usize,
++    blocks: File,
++    states: File,
++    log: Mutex<File>,
++    index: Mutex<Index>,
++    waiting: Mutex<usize>,
++    written: Condvar,
++}
++
++impl Shared {
++    fn record(&self, kind: Kind, slot: usize, held: Held) -> Result<()> {
++        self.log.lock().write_all(&encode(kind, slot, held))?;
++        self.index.lock().apply(kind, slot, held);
++        Ok(())
++    }
++
++    fn drop_state(&self, hash: u64) -> Result<()> {
++        let slot = self.index.lock().state_slot(hash);
++        match slot {
++            Some(slot) => self.record(Kind::StateGone, slot, Held { hash, sum: 0 }),
++            None => Ok(()),
++        }
++    }
++
++    fn write(&self, job: Job) -> Result<usize> {
++        if onecat_weights::cache::available_disk_bytes(&self.dir).is_some_and(|b| b < KEEP_FREE_BYTES) {
++            bail!("the drive has less than {} GiB free", KEEP_FREE_BYTES >> 30);
++        }
++        match job {
++            Job::Blocks(slots, buf) => {
++                for (&(slot, hash), bytes) in slots.iter().zip(buf.chunks_exact(self.block_bytes)) {
++                    let old = self.index.lock().blocks.remove(&slot);
++                    if let Some(old) = old
++                        && old.hash != hash
++                    {
++                        self.drop_state(old.hash)?;
++                    }
++                    self.blocks.write_all_at(bytes, (slot * self.block_bytes) as u64)?;
++                    let sum = checksum(hash, bytes);
++                    self.record(Kind::Block, slot, Held { hash, sum })?;
++                }
++                Ok(buf.len())
++            }
++            Job::State(hash, buf) => {
++                self.drop_state(hash)?;
++                let slot = {
++                    let index = self.index.lock();
++                    (0..self.max_states).find(|s| !index.states.contains_key(s))
++                };
++                let slot = slot.context("no free place for a state")?;
++                self.states.write_all_at(&buf, (slot * self.state_bytes) as u64)?;
++                let sum = checksum(hash, &buf);
++                self.record(Kind::State, slot, Held { hash, sum })?;
++                Ok(buf.len())
++            }
++            Job::DropState(hash) => self.drop_state(hash).map(|()| 0),
++        }
++    }
++}
++
++/// One KV block or state read back from the drive, waiting for its copy to the card.
++pub(crate) struct Loaded {
++    buf: Arc<Vec<u8>>,
++    start: usize,
++    len: usize,
++}
++
++impl Loaded {
++    pub(crate) fn bytes(&self) -> &[u8] {
++        &self.buf[self.start..self.start + self.len]
++    }
++}
++
++/// A block that was on the drive when 1Cat started.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct SavedBlock {
++    pub(crate) slot: usize,
++    pub(crate) hash: u64,
++    pub(crate) has_state: bool,
++}
++
++pub(crate) struct ChatDisk {
++    shared: Arc<Shared>,
++    max_blocks: usize,
++    loaded_blocks: Mutex<HashMap<u64, Loaded>>,
++    loaded_states: Mutex<HashMap<u64, Loaded>>,
++    jobs: Option<SyncSender<Job>>,
++    writer: Option<JoinHandle<()>>,
++    /// Held locked for as long as this process uses the folder.
++    _lock: File,
++}
++
++impl ChatDisk {
++    /// Opens `dir` for at most `max_bytes` of saved chats. `made_by` names the model and settings
++    /// the bytes depend on: chats saved under another name are thrown away.
++    pub(crate) fn open(
++        dir: &Path,
++        max_bytes: u64,
++        block_bytes: usize,
++        state_bytes: usize,
++        made_by: &str,
++    ) -> Result<Self> {
++        if block_bytes == 0 || state_bytes == 0 {
++            bail!("this model keeps no state that can be saved");
++        }
++        // A quarter for states: one per saved chat, against many blocks per chat.
++        let max_states = (max_bytes / 4) as usize / state_bytes;
++        let max_blocks = (max_bytes as usize - max_states * state_bytes) / block_bytes;
++        if max_states < 2 || max_blocks == 0 {
++            bail!("{max_bytes} bytes are too few for saved chats");
++        }
++        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
++        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
++        let lock = private_file().truncate(false).open(dir.join("lock"))?;
++        lock.try_lock()
++            .with_context(|| format!("{} is used by another 1Cat", dir.display()))?;
++
++        let made_by = format!("{made_by}\nblocks {max_blocks} x {block_bytes}\nstates {max_states} x {state_bytes}\n");
++        let about = dir.join("about.txt");
++        let index_path = dir.join("index.log");
++        if std::fs::read_to_string(&about).ok().as_deref() != Some(made_by.as_str()) {
++            for name in ["index.log", "blocks.bin", "states.bin"] {
++                let _ = std::fs::remove_file(dir.join(name));
++            }
++            private_file().truncate(true).open(&about)?.write_all(made_by.as_bytes())?;
++        }
++        let index = Index::read(&index_path)?;
++        let log = index.write_new(&index_path)?;
++        let open = |name| private_file().truncate(false).open(dir.join(name));
++        let shared = Arc::new(Shared {
++            dir: dir.to_owned(),
++            block_bytes,
++            state_bytes,
++            max_states,
++            blocks: open("blocks.bin")?,
++            states: open("states.bin")?,
++            log: Mutex::new(log),
++            index: Mutex::new(index),
++            waiting: Mutex::new(0),
++            written: Condvar::new(),
++        });
++        let (jobs, todo) = sync_channel::<Job>(WRITE_QUEUE);
++        let to_write = Arc::clone(&shared);
++        let writer = std::thread::Builder::new()
++            .name("chat-disk".into())
++            .spawn(move || {
++                let mut total = 0usize;
++                for job in todo {
++                    match to_write.write(job) {
++                        Ok(n) => total += n,
++                        Err(e) => warn!(error = %e, "part of a chat was not saved to the drive"),
++                    }
++                    let mut waiting = to_write.waiting.lock();
++                    *waiting -= 1;
++                    if *waiting == 0 {
++                        info!(written_mb = total >> 20, "chats saved to the drive since the start");
++                        to_write.written.notify_all();
++                    }
++                }
++            })?;
++        Ok(Self {
++            shared,
++            max_blocks,
++            loaded_blocks: Mutex::default(),
++            loaded_states: Mutex::default(),
++            jobs: Some(jobs),
++            writer: Some(writer),
++            _lock: lock,
++        })
++    }
++
++    pub(crate) fn max_blocks(&self) -> usize {
++        self.max_blocks
++    }
++
++    pub(crate) fn max_states(&self) -> usize {
++        self.shared.max_states
++    }
++
++    pub(crate) fn block_bytes(&self) -> usize {
++        self.shared.block_bytes
++    }
++
++    pub(crate) fn state_bytes(&self) -> usize {
++        self.shared.state_bytes
++    }
++
++    /// Everything on the drive, oldest first.
++    pub(crate) fn saved(&self) -> Vec<SavedBlock> {
++        let index = self.shared.index.lock();
++        let states: std::collections::HashSet<u64> =
++            index.states.values().map(|h| h.hash).collect();
++        let block = |&slot: &usize| {
++            let hash = index.blocks.get(&slot)?.hash;
++            let has_state = states.contains(&hash);
++            Some(SavedBlock { slot, hash, has_state })
++        };
++        index.order.iter().filter_map(block).collect()
++    }
++
++    fn send(&self, job: Job) {
++        *self.shared.waiting.lock() += 1;
++        if self.jobs.as_ref().is_none_or(|jobs| jobs.send(job).is_err()) {
++            *self.shared.waiting.lock() -= 1;
++        }
++    }
++
++    /// Queues blocks for writing; `buf` holds them one after another in the order of `slots`.
++    pub(crate) fn save_blocks(&self, slots: Vec<(usize, u64)>, buf: Vec<u8>) {
++        self.send(Job::Blocks(slots, buf));
++    }
++
++    pub(crate) fn save_state(&self, hash: u64, buf: Vec<u8>) {
++        self.send(Job::State(hash, buf));
++    }
++
++    pub(crate) fn drop_state(&self, hash: u64) {
++        self.send(Job::DropState(hash));
++    }
++
++    /// Reads a chat into memory and checks it: `blocks` as `(slot, hash)` and the state saved for
++    /// the hash `state`. `false` when any of it is missing or damaged; then nothing stays loaded.
++    pub(crate) fn load(&self, blocks: &[(usize, u64)], state: Option<u64>) -> bool {
++        let start = Instant::now();
++        let sh = &self.shared;
++        let mut waiting = sh.waiting.lock();
++        while *waiting > 0 {
++            sh.written.wait(&mut waiting);
++        }
++        drop(waiting);
++        let (block_sums, state_at) = {
++            let index = sh.index.lock();
++            let sums: Option<Vec<u64>> = blocks
++                .iter()
++                .map(|(slot, hash)| index.blocks.get(slot).filter(|h| h.hash == *hash))
++                .map(|held| held.map(|h| h.sum))
++                .collect();
++            let find = |hash| {
++                let slot = index.state_slot(hash)?;
++                Some((hash, slot, index.states[&slot].sum))
++            };
++            (sums, state.map(find))
++        };
++        let (Some(sums), false) = (block_sums, state_at == Some(None)) else {
++            return false;
++        };
++        let state_at = state_at.flatten();
++
++        let bb = sh.block_bytes;
++        let mut buf = vec![0u8; blocks.len() * bb];
++        let mut state_buf = vec![0u8; state_at.map_or(0, |_| sh.state_bytes)];
++        // Pieces of neighbouring slots, read by many threads at once: one long read is much slower.
++        let mut pieces = Vec::new();
++        let mut rest = &mut buf[..];
++        let next_to = |a: &(usize, u64), b: &(usize, u64)| a.0 + 1 == b.0;
++        for run in blocks.chunk_by(next_to) {
++            for run in run.chunks((READ_BYTES / bb).max(1)) {
++                let (to, after) = rest.split_at_mut(run.len() * bb);
++                pieces.push((&sh.blocks, run[0].0 * bb, to));
++                rest = after;
++            }
++        }
++        let state_start = state_at.map_or(0, |(_, slot, _)| slot * sh.state_bytes);
++        for (i, to) in state_buf.chunks_mut(READ_BYTES).enumerate() {
++            pieces.push((&sh.states, state_start + i * READ_BYTES, to));
++        }
++        let pieces = Mutex::new(pieces);
++        let read = || {
++            loop {
++                let Some((file, at, to)) = pieces.lock().pop() else {
++                    return true;
++                };
++                if file.read_exact_at(to, at as u64).is_err() {
++                    return false;
++                }
++            }
++        };
++        let all = |work: &(dyn Fn() -> bool + Sync), threads: usize| {
++            std::thread::scope(|scope| {
++                let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
++                threads.into_iter().all(|t| t.join().unwrap_or(false))
++            })
++        };
++        let mut good = all(&read, READ_THREADS);
++        drop(pieces);
++        let next = AtomicUsize::new(0);
++        let check = || {
++            loop {
++                let i = next.fetch_add(1, Ordering::Relaxed);
++                let Some((&(_, hash), &sum)) = blocks.get(i).zip(sums.get(i)) else {
++                    return true;
++                };
++                if checksum(hash, &buf[i * bb..(i + 1) * bb]) != sum {
++                    return false;
++                }
++            }
++        };
++        good = good
++            && all(&check, CHECK_THREADS)
++            && state_at.is_none_or(|(hash, _, sum)| checksum(hash, &state_buf) == sum);
++        if !good {
++            warn!("a saved chat is damaged and will be read again");
++            return false;
++        }
++        info!(
++            blocks = blocks.len(),
++            mb = (buf.len() + state_buf.len()) >> 20,
++            ms = start.elapsed().as_millis() as u64,
++            "read a saved chat from the drive"
++        );
++        let buf = Arc::new(buf);
++        self.loaded_blocks.lock().extend(blocks.iter().enumerate().map(|(i, &(_, hash))| {
++            let piece = Loaded { buf: Arc::clone(&buf), start: i * bb, len: bb };
++            (hash, piece)
++        }));
++        if let Some(hash) = state {
++            let len = state_buf.len();
++            let piece = Loaded { buf: Arc::new(state_buf), start: 0, len };
++            self.loaded_states.lock().insert(hash, piece);
++        }
++        true
++    }
++
++    /// Lets go of a loaded chat that is not going to be used after all.
++    pub(crate) fn unload(&self, hashes: &[u64]) {
++        for &hash in hashes {
++            self.take_block(hash);
++            self.take_state(hash);
++        }
++    }
++
++    pub(crate) fn take_block(&self, hash: u64) -> Option<Loaded> {
++        self.loaded_blocks.lock().remove(&hash)
++    }
++
++    pub(crate) fn take_state(&self, hash: u64) -> Option<Loaded> {
++        self.loaded_states.lock().remove(&hash)
++    }
++}
++
++impl Drop for ChatDisk {
++    /// Finishes the writes that are still waiting.
++    fn drop(&mut self) {
++        self.jobs = None;
++        if let Some(writer) = self.writer.take() {
++            let _ = writer.join();
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "chat_disk_tests.rs"]
++pub(crate) mod tests;
+diff --git a/crates/onecat-engine/src/engine/chat_disk_tests.rs b/crates/onecat-engine/src/engine/chat_disk_tests.rs
+new file mode 100644
+index 0000000..5c82f09
+--- /dev/null
++++ b/crates/onecat-engine/src/engine/chat_disk_tests.rs
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++use std::os::unix::fs::{FileExt, PermissionsExt};
++use std::path::PathBuf;
++
++use super::ChatDisk;
++
++const BLOCK: usize = 1000;
++const STATE: usize = 5000;
++
++/// A folder of its own that goes away with the test.
++pub(crate) struct TestDir(pub(crate) PathBuf);
++
++impl TestDir {
++    pub(crate) fn new(name: &str) -> Self {
++        let dir = std::env::temp_dir().join(format!("chat-disk-{name}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        Self(dir)
++    }
++}
++
++impl Drop for TestDir {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++fn open(dir: &TestDir, made_by: &str) -> ChatDisk {
++    ChatDisk::open(&dir.0, 80_000, BLOCK, STATE, made_by).unwrap()
++}
++
++/// Saves blocks 1, 2 and 3 with the state of 3.
++fn save(disk: &ChatDisk) {
++    let buf = [1u8, 2, 3].map(|b| [b; BLOCK]).concat();
++    disk.save_blocks(vec![(0, 1), (1, 2), (2, 3)], buf);
++    disk.save_state(3, vec![9; STATE]);
++}
++
++const CHAT: [(usize, u64); 3] = [(0, 1), (1, 2), (2, 3)];
++
++#[test]
++fn a_chat_comes_back_after_a_restart() {
++    let dir = TestDir::new("restart");
++    save(&open(&dir, "a"));
++    let disk = open(&dir, "a");
++    let saved: Vec<_> = disk
++        .saved()
++        .iter()
++        .map(|b| (b.slot, b.hash, b.has_state))
++        .collect();
++    assert_eq!(saved, [(0, 1, false), (1, 2, false), (2, 3, true)]);
++    assert!(disk.load(&CHAT, Some(3)));
++    assert_eq!(disk.take_block(2).unwrap().bytes(), [2; BLOCK]);
++    assert_eq!(disk.take_state(3).unwrap().bytes(), [9; STATE]);
++    assert!(disk.take_state(3).is_none());
++    disk.unload(&[1, 3]);
++    assert!(disk.take_block(1).is_none());
++}
++
++#[test]
++fn another_model_starts_empty_and_a_second_engine_is_refused() {
++    let dir = TestDir::new("other");
++    let first = open(&dir, "a");
++    save(&first);
++    assert!(ChatDisk::open(&dir.0, 80_000, BLOCK, STATE, "a").is_err());
++    drop(first);
++    assert!(open(&dir, "b").saved().is_empty());
++}
++
++#[test]
++fn damaged_and_half_written_chats_are_not_used() {
++    let dir = TestDir::new("damaged");
++    save(&open(&dir, "a"));
++    let blocks = std::fs::File::options()
++        .write(true)
++        .open(dir.0.join("blocks.bin"))
++        .unwrap();
++    blocks.write_all_at(&[7], BLOCK as u64 + 5).unwrap();
++    // The last record, the state, is cut short.
++    let log = std::fs::File::options()
++        .write(true)
++        .open(dir.0.join("index.log"))
++        .unwrap();
++    log.set_len(log.metadata().unwrap().len() - 1).unwrap();
++
++    let disk = open(&dir, "a");
++    assert_eq!(disk.saved().len(), 3);
++    assert!(disk.load(&CHAT[..1], None));
++    assert!(!disk.load(&CHAT, None), "block 2 is damaged");
++    assert!(!disk.load(&CHAT[..1], Some(3)), "the state is gone");
++    assert!(!disk.load(&[(0, 5)], None), "slot 0 holds another block");
++}
++
++#[test]
++fn a_slot_used_again_forgets_what_it_held() {
++    let dir = TestDir::new("reuse");
++    let disk = open(&dir, "a");
++    save(&disk);
++    disk.save_blocks(vec![(2, 4)], vec![4; BLOCK]);
++    disk.drop_state(77);
++    assert!(disk.load(&[(2, 4)], None));
++    assert!(!disk.load(&[(2, 3)], None));
++    assert!(!disk.load(&[], Some(3)), "its state went with it");
++    for hash in 10..10 + disk.max_states() as u64 {
++        disk.save_state(hash, vec![1; STATE]);
++    }
++    disk.drop_state(10);
++    disk.save_state(99, vec![2; STATE]);
++    assert!(disk.load(&[], Some(99)));
++}
++
++#[test]
++fn only_the_owner_can_read_saved_chats() {
++    let dir = TestDir::new("private");
++    let disk = open(&dir, "a");
++    save(&disk);
++    let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
++    assert_eq!(mode(dir.0.clone()), 0o700);
++    for file in std::fs::read_dir(&dir.0).unwrap() {
++        assert_eq!(mode(file.unwrap().path()), 0o600);
++    }
++}
+diff --git a/crates/onecat-engine/src/engine/host_kv_slab.rs b/crates/onecat-engine/src/engine/host_kv_slab.rs
+index 440bf96..004c43a 100644
+--- a/crates/onecat-engine/src/engine/host_kv_slab.rs
++++ b/crates/onecat-engine/src/engine/host_kv_slab.rs
+@@ -9,7 +9,7 @@
+ //   - Linux NUMA interleave guard preventing Socket-0 exhaustion on multi-socket nodes
+ 
+ use std::collections::{HashMap, VecDeque};
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use anyhow::{Context, Result, bail};
+ use onecat_kv::{
+@@ -281,6 +281,7 @@ pub(super) struct SharedHostKvRegistry {
+     // Minimum hot blocks and whether every rank can enter overflow.
+     hot_pool: Mutex<(usize, bool)>,
+     groups: Mutex<HashMap<usize, Arc<PinnedBuf<u8>>>>,
++    pub(super) chat_disk: OnceLock<Option<Arc<super::chat_disk::ChatDisk>>>,
+ }
+ 
+ impl SharedHostKvRegistry {
+@@ -288,6 +289,7 @@ impl SharedHostKvRegistry {
+         Arc::new(Self {
+             hot_pool: Mutex::new((usize::MAX, true)),
+             groups: Mutex::default(),
++            chat_disk: OnceLock::new(),
+         })
+     }
+ 
+diff --git a/crates/onecat-engine/src/engine/mod.rs b/crates/onecat-engine/src/engine/mod.rs
+index c81bc3c..c9dafbe 100644
+--- a/crates/onecat-engine/src/engine/mod.rs
++++ b/crates/onecat-engine/src/engine/mod.rs
+@@ -3,6 +3,7 @@
+ // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
+ // and Full MTP k=1..4 Speculative Decoding.
+ 
++pub(crate) mod chat_disk;
+ mod compiled_loop;
+ mod host_kv_slab;
+ mod host_state_slab;
+@@ -13,6 +14,7 @@ mod pd_api;
+ mod pp_loop;
+ #[cfg(test)]
+ mod prefix_state_reuse_tests;
++mod rank_chat_disk;
+ mod rank_worker;
+ mod rank_worker_init;
+ pub(crate) mod sampler;
+@@ -443,6 +445,7 @@ impl OnecatEngine {
+                 gdn_host_bytes_per_slot,
+             )
+             .with_l2_state_cache(l2_state_slots)
++            .with_saved_chats(reports.first().and_then(|r| r.chat_disk.clone()))
+             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
+             .with_decode_frontier_checkpoints(decode_frontier)
+             .with_captured_spec_ks(captured_spec_ks);
+diff --git a/crates/onecat-engine/src/engine/rank_chat_disk.rs b/crates/onecat-engine/src/engine/rank_chat_disk.rs
+new file mode 100644
+index 0000000..9c57cf0
+--- /dev/null
++++ b/crates/onecat-engine/src/engine/rank_chat_disk.rs
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! Copies saved chats between the card and [`ChatDisk`]. Turned on with `ONECAT_CHAT_DISK_DIR`;
++//! `ONECAT_CHAT_DISK_GB` limits its size.
++
++use std::collections::VecDeque;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, mpsc};
++
++use anyhow::{Context, Result};
++use onecat_kv::{
++    HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp,
++    HiCachePrefetchOp,
++};
++use onecat_models::ModelRunner;
++use onecat_ops::mem as ops_mem;
++use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, Stream};
++use tracing::{error, info, warn};
++
++use super::chat_disk::ChatDisk;
++use super::host_state_slab::HostStateSlab;
++use super::rank_worker_init::RankCtx;
++use super::single_node_control::{PendingAck, drain_pending_acks};
++use super::types::{WorkerCmd, WorkerResult};
++use crate::scheduler::ContinuousScheduler;
++
++const DEFAULT_GB: u64 = 30;
++const WRITE_BATCH_BYTES: usize = 64 << 20;
++
++pub(super) struct RankChatDisk {
++    disk: Arc<ChatDisk>,
++    stream: Stream,
++    ready: Event,
++    done: Event,
++}
++
++/// Names what the saved bytes depend on.
++fn made_by(ctx: &RankCtx) -> String {
++    let stamp = |path: PathBuf| {
++        let meta = std::fs::metadata(&path).ok();
++        let changed = meta.as_ref().and_then(|m| m.modified().ok());
++        format!("{} {:?} {changed:?}", path.display(), meta.map(|m| m.len()))
++    };
++    format!(
++        "1Cat {}\nmodel {}\npack {}\nkv {:?}, {} tokens a block",
++        env!("CARGO_PKG_VERSION"),
++        stamp(ctx.config.model_path.join("config.json")),
++        stamp(ctx.config.pack_dir.join("rank0.1cw")),
++        ctx.plan.kv_codec,
++        ctx.plan.block_size,
++    )
++}
++
++fn open(ctx: &RankCtx, runner: &dyn ModelRunner, dir: &Path) -> Result<Arc<ChatDisk>> {
++    let gb = match std::env::var("ONECAT_CHAT_DISK_GB") {
++        Ok(gb) => gb.trim().parse().context("ONECAT_CHAT_DISK_GB")?,
++        Err(_) => DEFAULT_GB,
++    };
++    let disk = ChatDisk::open(
++        dir,
++        gb << 30,
++        runner.kv_host_bytes_per_block(),
++        runner.gdn_host_bytes_per_slot(),
++        &made_by(ctx),
++    )?;
++    Ok(Arc::new(disk))
++}
++
++impl RankChatDisk {
++    /// `None` when it is off or can't work here; serving goes on without it.
++    pub(super) fn alloc(
++        ctx: &RankCtx,
++        runner: &mut dyn ModelRunner,
++        ram_hicache: bool,
++        stream: OnecatStream,
++    ) -> Result<Option<Self>> {
++        let Some(dir) = std::env::var_os("ONECAT_CHAT_DISK_DIR").filter(|d| !d.is_empty()) else {
++            return Ok(None);
++        };
++        let dir = PathBuf::from(dir);
++        if ctx.world_size > 1 || ram_hicache || runner.num_gdn_prefix_slots() == 0 {
++            warn!(
++                "chats are not saved to the drive: that needs one card, a hybrid model and a \
++                 context larger than the card holds"
++            );
++            return Ok(None);
++        }
++        // Waking up from sleep finds it open already.
++        let disk = ctx.shared_host_kv.chat_disk.get_or_init(|| {
++            open(ctx, runner, &dir)
++                .inspect_err(|e| warn!(error = %e, "chats are not saved to the drive"))
++                .ok()
++        });
++        let Some(disk) = disk.clone() else {
++            return Ok(None);
++        };
++        info!(
++            dir = %dir.display(),
++            saved_tokens = disk.saved().len() * ctx.plan.block_size,
++            max_tokens = disk.max_blocks() * ctx.plan.block_size,
++            max_states = disk.max_states(),
++            "chats are saved to the drive"
++        );
++        runner.init_hicache_packer(&ctx.sess, stream)?;
++        Ok(Some(Self {
++            disk,
++            stream: Stream::new(&ctx.sess, false)?,
++            ready: Event::new(&ctx.sess, false)?,
++            done: Event::new(&ctx.sess, false)?,
++        }))
++    }
++
++    pub(super) fn disk(&self) -> &Arc<ChatDisk> {
++        &self.disk
++    }
++
++    fn wait_for(&self, compute: OnecatStream) -> Result<()> {
++        ops_mem::event_record(&self.ready, compute)?;
++        ops_mem::stream_wait_event(self.stream.raw(), &self.ready)?;
++        Ok(())
++    }
++
++    /// First part of a save, before demotes can overwrite the states in RAM.
++    pub(super) fn save_states_in_ram(
++        &self,
++        slab: Option<&HostStateSlab>,
++        ops: &[HiCacheEvictOp],
++    ) -> Result<()> {
++        for op in ops {
++            if op.l1_block_id == HICACHE_DROP_GDN_ONLY_L1_BLOCK {
++                self.disk.drop_state(op.block_hash);
++            }
++        }
++        let Some(slab) = slab else {
++            return Ok(());
++        };
++        if ops.iter().any(|op| op.src_state_slab_slot.is_some()) {
++            slab.sync_stream()?;
++        }
++        for op in ops {
++            if let Some(slot) = op.src_state_slab_slot {
++                let mut buf = vec![0u8; self.disk.state_bytes()];
++                slab.copy_slot_to_slice(slot, &mut buf)?;
++                self.disk.save_state(op.block_hash, buf);
++            }
++        }
++        Ok(())
++    }
++
++    /// Second part: the KV blocks and the states on the card.
++    pub(super) fn save_from_card(
++        &self,
++        runner: &dyn ModelRunner,
++        ops: &[HiCacheEvictOp],
++        compute: OnecatStream,
++    ) -> Result<()> {
++        self.wait_for(compute)?;
++        let not_blocks = [HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK];
++        let blocks: Vec<_> = ops
++            .iter()
++            .filter(|op| !not_blocks.contains(&op.l1_block_id))
++            .collect();
++        let block_bytes = self.disk.block_bytes();
++        for batch in blocks.chunks((WRITE_BATCH_BYTES / block_bytes).max(1)) {
++            let mut buf = vec![0u8; batch.len() * block_bytes];
++            let base = HostMutPtr::from_mut_slice(&mut buf);
++            let copies: Vec<_> = batch
++                .iter()
++                .enumerate()
++                .map(|(i, op)| (op.l1_block_id, base.byte_add(i * block_bytes)))
++                .collect();
++            let raw = self.stream.raw();
++            runner.evict_kv_blocks_batch_to_host_async(&copies, raw, &self.done)?;
++            self.stream.sync()?;
++            let slots = batch.iter().map(|op| (op.l2_slot_id, op.block_hash));
++            self.disk.save_blocks(slots.collect(), buf);
++        }
++        for op in ops {
++            if let Some(slot) = op.gdn_snapshot_slot {
++                let mut buf = vec![0u8; self.disk.state_bytes()];
++                let dst = HostMutPtr::from_mut_slice(&mut buf);
++                runner.evict_gdn_slot_to_host_async(slot, dst, self.stream.raw(), &self.done)?;
++                self.stream.sync()?;
++                self.disk.save_state(op.block_hash, buf);
++            }
++        }
++        Ok(())
++    }
++
++    /// Copies chats to the card that the scheduler had [`ChatDisk::load`] read before.
++    pub(super) fn restore(
++        &self,
++        runner: &dyn ModelRunner,
++        ops: &[HiCachePrefetchOp],
++        compute: OnecatStream,
++    ) -> Result<()> {
++        self.wait_for(compute)?;
++        let blocks = ops
++            .iter()
++            .map(|op| self.disk.take_block(op.block_hash))
++            .collect::<Option<Vec<_>>>()
++            .context("a saved KV block was not loaded")?;
++        let copies: Vec<_> = blocks
++            .iter()
++            .zip(ops)
++            .map(|(block, op)| (HostPtr::from_slice(block.bytes()), op.dst_l1_block_id))
++            .collect();
++        let raw = self.stream.raw();
++        runner.prefetch_kv_blocks_batch_from_host_async(&copies, raw, &self.done)?;
++        for op in ops {
++            if let Some(slot) = op.dst_gdn_snapshot_slot {
++                let state = self
++                    .disk
++                    .take_state(op.block_hash)
++                    .context("a saved state was not loaded")?;
++                let src = HostPtr::from_slice(state.bytes());
++                runner.prefetch_gdn_slot_from_host_async(src, slot, raw, &self.done)?;
++                self.stream.sync()?;
++            }
++        }
++        // `blocks` must live until the copies are done.
++        self.stream.sync()?;
++        Ok(())
++    }
++}
++
++/// Saves quiet chats, or all of them, while no request is running. `false` when a worker failed.
++pub(super) fn save_chats_while_idle(
++    scheduler: &mut ContinuousScheduler,
++    all: bool,
++    worker_txs: &[mpsc::Sender<WorkerCmd>],
++    worker_done_rxs: &[mpsc::Receiver<Result<WorkerResult>>],
++    pending_acks: &mut VecDeque<PendingAck>,
++) -> bool {
++    scheduler.plan_chat_saves(all);
++    let ops = scheduler.take_hicache_evict_ops();
++    if ops.is_empty() {
++        return true;
++    }
++    if !drain_pending_acks(worker_done_rxs, pending_acks) {
++        return false;
++    }
++    for tx in worker_txs {
++        if tx.send(WorkerCmd::SaveChats(ops.clone())).is_err() {
++            error!("rank worker channel disconnected while saving chats");
++            return false;
++        }
++    }
++    worker_done_rxs.iter().all(|rx| match rx.recv() {
++        Ok(Ok(WorkerResult::Synced)) => true,
++        Ok(Err(e)) => {
++            error!(error = %e, "saving chats failed on a rank worker");
++            false
++        }
++        _ => {
++            error!("rank worker channel closed while saving chats");
++            false
++        }
++    })
++}
+diff --git a/crates/onecat-engine/src/engine/rank_worker.rs b/crates/onecat-engine/src/engine/rank_worker.rs
+index e19ac31..cb8e99d 100644
+--- a/crates/onecat-engine/src/engine/rank_worker.rs
++++ b/crates/onecat-engine/src/engine/rank_worker.rs
+@@ -362,6 +362,16 @@ pub(super) fn rank_worker_main(
+                     break;
+                 }
+             }
++            WorkerCmd::SaveChats(ops) => {
++                let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
++                let res = match active.as_mut() {
++                    Some(st) => rank_worker_aux::save_chats(&ctx, st, &ops, stream),
++                    None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
++                };
++                if send_worker_res(&ctx, &done_tx, res) {
++                    break;
++                }
++            }
+             WorkerCmd::EmbedChunk {
+                 step,
+                 hicache_evict_ops,
+diff --git a/crates/onecat-engine/src/engine/rank_worker_aux.rs b/crates/onecat-engine/src/engine/rank_worker_aux.rs
+index df0b22f..660ccca 100644
+--- a/crates/onecat-engine/src/engine/rank_worker_aux.rs
++++ b/crates/onecat-engine/src/engine/rank_worker_aux.rs
+@@ -252,6 +252,9 @@ pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
+     st: &mut ActiveRankState,
+     evict_ops: &[HiCacheEvictOp],
+ ) -> Result<()> {
++    if let Some(ref disk) = st.chat_disk {
++        return disk.save_states_in_ram(st.state_slab.as_ref(), evict_ops);
++    }
+     if !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some()) {
+         return Ok(());
+     }
+@@ -325,6 +328,9 @@ pub(super) fn execute_hicache_evicts_lockstep(
+     if evict_ops.is_empty() {
+         return Ok(());
+     }
++    if let Some(ref disk) = st.chat_disk {
++        return disk.save_from_card(st.runner.as_ref(), evict_ops, stream);
++    }
+     let Some(ref mut hc) = st.hicache_host else {
+         return Ok(());
+     };
+@@ -348,6 +354,9 @@ pub(super) fn execute_hicache_prefetches_lockstep(
+     if prefetch_ops.is_empty() {
+         return Ok(());
+     }
++    if let Some(ref disk) = st.chat_disk {
++        return disk.restore(st.runner.as_ref(), prefetch_ops, stream);
++    }
+     let Some(ref mut hc) = st.hicache_host else {
+         return Ok(());
+     };
+@@ -393,6 +402,20 @@ pub(super) fn drain_before_lane(
+     Ok(super::WorkerResult::Synced)
+ }
+ 
++pub(super) fn save_chats(
++    ctx: &RankCtx,
++    st: &mut ActiveRankState,
++    ops: &[HiCacheEvictOp],
++    stream: OnecatStream,
++) -> Result<super::WorkerResult> {
++    if st.overlap.in_flight_slot.is_some() {
++        st.overlap.drain_streams(stream)?;
++    }
++    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, ops)?;
++    execute_hicache_evicts_lockstep(ctx, st, ops, stream)?;
++    Ok(super::WorkerResult::Synced)
++}
++
+ pub(super) fn run_mtp_prefill_sync(
+     ctx: &RankCtx,
+     st: &mut ActiveRankState,
+diff --git a/crates/onecat-engine/src/engine/rank_worker_init.rs b/crates/onecat-engine/src/engine/rank_worker_init.rs
+index 03333ff..0885005 100644
+--- a/crates/onecat-engine/src/engine/rank_worker_init.rs
++++ b/crates/onecat-engine/src/engine/rank_worker_init.rs
+@@ -23,6 +23,7 @@ use tracing::{info, warn};
+ 
+ use super::host_kv_slab::{RankHiCacheHost, SharedHostKvRegistry};
+ use super::host_state_slab::HostStateSlab;
++use super::rank_chat_disk::RankChatDisk;
+ use super::sampler::SamplerBuffers;
+ use super::types::{OverlapRankState, RankInitReport};
+ 
+@@ -55,6 +56,7 @@ pub(super) struct ActiveRankState {
+     pub(super) overlap: OverlapRankState,
+     pub(super) hicache_host: Option<RankHiCacheHost>,
+     pub(super) state_slab: Option<HostStateSlab>,
++    pub(super) chat_disk: Option<RankChatDisk>,
+     pub(super) sampler_bufs: SamplerBuffers,
+     pub(super) runner: Box<dyn ModelRunner>,
+     pub(super) captured_decode_buckets: HashSet<usize>,
+@@ -465,6 +467,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
+             runner.as_mut(),
+             stream,
+         )?;
++        let chat_disk = RankChatDisk::alloc(ctx, runner.as_mut(), hicache_host.is_some(), stream)?;
+         let sampler_bufs = SamplerBuffers::alloc(
+             &ctx.sess,
+             ctx.rank,
+@@ -481,6 +484,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
+             overlap,
+             hicache_host,
+             state_slab,
++            chat_disk,
+             sampler_bufs,
+             max_batch,
+         ))
+@@ -508,6 +512,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
+         overlap,
+         hicache_host,
+         state_slab,
++        chat_disk,
+         sampler_bufs,
+         max_batch,
+     ) = init_res?;
+@@ -696,6 +701,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
+             runner.l1_hot_kv_blocks() < runner.usable_kv_blocks(),
+         ),
+         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
++        chat_disk: chat_disk.as_ref().map(|c| Arc::clone(c.disk())),
+         max_rows_after_saved_state: runner.max_rows_after_saved_state(),
+         supports_decode_frontier_checkpoints: runner.supports_decode_frontier_checkpoints(),
+         supports_embeddings: runner.supports_embeddings(),
+@@ -706,6 +712,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
+         overlap,
+         hicache_host,
+         state_slab,
++        chat_disk,
+         sampler_bufs,
+         runner,
+         captured_decode_buckets,
+diff --git a/crates/onecat-engine/src/engine/single_node.rs b/crates/onecat-engine/src/engine/single_node.rs
+index 1213113..91aec1c 100644
+--- a/crates/onecat-engine/src/engine/single_node.rs
++++ b/crates/onecat-engine/src/engine/single_node.rs
+@@ -22,6 +22,7 @@ use super::lane_boot::{
+     pump_prefill_lane,
+ };
+ use super::lane_worker::LaneWorkerPool;
++use super::rank_chat_disk::save_chats_while_idle;
+ use super::single_node_control::{
+     CoordinatorExitGuard, PendingAck, PendingControls, absorb_awake_controls, drain_pending_acks,
+     process_awake_controls, recv_rank0_tokens, requeue_unexecuted_step_ops, run_sleeping_iteration,
+@@ -103,6 +104,18 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
+         };
+     }
+ 
++    macro_rules! save_chats {
++        ($all:expr) => {
++            save_chats_while_idle(
++                &mut scheduler,
++                $all,
++                &worker_txs,
++                &worker_done_rxs,
++                &mut pending_acks,
++            )
++        };
++    }
++
+     macro_rules! pump_lane {
+         ($admit:expr, $demote:expr, $on_prim:expr, $has_inf:expr, $can_drain:expr) => {{
+             let (allow_admit, allow_demote) = ($admit, $demote);
+@@ -294,6 +307,10 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
+                 if metrics.dirty {
+                     metrics.publish(&shared, &scheduler, mtp_steps);
+                 }
++                if !scheduler.has_active_lane_jobs() && !save_chats!(false) {
++                    fatal_exit = true;
++                    break;
++                }
+                 let mut inc = shared.incoming.lock();
+                 shared.has_incoming.store(false, Ordering::Release);
+                 shared.incoming_reqs.store(0, Ordering::Release);
+@@ -764,6 +781,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
+     if !fatal_exit && !pending_acks.is_empty() {
+         let _ = drain_pending_acks(&worker_done_rxs, &mut pending_acks);
+     }
++    if !fatal_exit && inflight.is_none() && !is_sleeping {
++        save_chats!(true);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/onecat-engine/src/engine/single_node_control.rs b/crates/onecat-engine/src/engine/single_node_control.rs
+index ba1eab7..1e38116 100644
+--- a/crates/onecat-engine/src/engine/single_node_control.rs
++++ b/crates/onecat-engine/src/engine/single_node_control.rs
+@@ -421,6 +421,7 @@ pub(super) fn apply_wake_reports(
+         )
+         .with_split_saves(split_saves)
+         .with_l2_state_cache(l2_state_slots)
++        .with_saved_chats(r0.chat_disk.clone())
+         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
+         .with_mtp_prefix_next(
+             sched_cfg
+diff --git a/crates/onecat-engine/src/engine/single_node_tests.rs b/crates/onecat-engine/src/engine/single_node_tests.rs
+index 1a7ddf2..e9d2e54 100644
+--- a/crates/onecat-engine/src/engine/single_node_tests.rs
++++ b/crates/onecat-engine/src/engine/single_node_tests.rs
+@@ -67,6 +67,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
+         gdn_host_bytes_per_slot: 0,
+         prefix_hicache_bytes_per_rank: 0,
+         l2_state_slots: 0,
++        chat_disk: None,
+         max_rows_after_saved_state: None,
+         supports_decode_frontier_checkpoints: false,
+         supports_embeddings: true,
+@@ -227,6 +228,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
+                             break;
+                         }
+                     }
++                    WorkerCmd::SaveChats(_) => unreachable!("chats are not saved here"),
+                     WorkerCmd::EmbedChunk { .. } => {
+                         if done_tx.send(Ok(WorkerResult::EmbedHidden(None))).is_err() {
+                             break;
+@@ -386,6 +388,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
+                     WorkerCmd::MtpSync { .. } | WorkerCmd::SyncTieredKv { .. } => {
+                         let _ = done_tx.send(Ok(WorkerResult::Synced));
+                     }
++                    WorkerCmd::SaveChats(_) => unreachable!("chats are not saved here"),
+                     WorkerCmd::EmbedChunk { .. } => {
+                         let _ = done_tx.send(Ok(WorkerResult::EmbedHidden(None)));
+                     }
+diff --git a/crates/onecat-engine/src/engine/types.rs b/crates/onecat-engine/src/engine/types.rs
+index 759b998..0273641 100644
+--- a/crates/onecat-engine/src/engine/types.rs
++++ b/crates/onecat-engine/src/engine/types.rs
+@@ -193,6 +193,7 @@ pub(super) enum WorkerCmd {
+         step: Arc<StepInput>,
+         hicache_evict_ops: Vec<HiCacheEvictOp>,
+     },
++    SaveChats(Vec<HiCacheEvictOp>),
+     Sleep,
+     Wake,
+     Shutdown,
+@@ -437,6 +438,7 @@ pub(super) struct RankInitReport {
+     pub(super) gdn_host_bytes_per_slot: usize,
+     pub(super) prefix_hicache_bytes_per_rank: usize,
+     pub(super) l2_state_slots: usize,
++    pub(super) chat_disk: Option<Arc<super::chat_disk::ChatDisk>>,
+     pub(super) max_rows_after_saved_state: Option<usize>,
+     pub(super) supports_decode_frontier_checkpoints: bool,
+     pub(super) supports_embeddings: bool,
+diff --git a/crates/onecat-engine/src/scheduler/commit.rs b/crates/onecat-engine/src/scheduler/commit.rs
+index b7e32bd..139b60c 100644
+--- a/crates/onecat-engine/src/scheduler/commit.rs
++++ b/crates/onecat-engine/src/scheduler/commit.rs
+@@ -437,6 +437,7 @@ impl ContinuousScheduler {
+                     self.release_gdn_slot(seq.gdn_slot);
+                 }
+                 self.release_mtp_slot(seq.mtp_slot);
++                self.note_finished_chat(&seq);
+             } else {
+                 self.fail_pending_pd_hold(fid, "sequence finished without active state");
+             }
+diff --git a/crates/onecat-engine/src/scheduler/mod.rs b/crates/onecat-engine/src/scheduler/mod.rs
+index b46e832..3822b84 100644
+--- a/crates/onecat-engine/src/scheduler/mod.rs
++++ b/crates/onecat-engine/src/scheduler/mod.rs
+@@ -21,6 +21,7 @@ mod preempt;
+ pub(crate) mod prefix;
+ mod prefix_boundaries;
+ mod prompt_keys;
++mod saved_chats;
+ mod spec_cost;
+ mod tail_snapshot;
+ mod vision_prefix;
+@@ -279,6 +280,7 @@ pub struct ContinuousScheduler {
+     prompt_keys: prompt_keys::PromptKeys,
+     pub(super) hybrid_cache: Option<HybridPrefixCache>,
+     pub(super) l2_state_cache: Option<L2StateCache>,
++    saved_chats: Option<saved_chats::SavedChats>,
+     pub(super) pending_state_l2_demotes: Vec<StateL2DemoteOp>,
+     pub(super) pending_state_l2_promotes: Vec<StateL2PromoteOp>,
+     pub(super) free_gdn_slots: VecDeque<i32>,
+@@ -373,6 +375,7 @@ impl ContinuousScheduler {
+             prompt_keys: prompt_keys::PromptKeys::default(),
+             hybrid_cache: None,
+             l2_state_cache: None,
++            saved_chats: None,
+             pending_state_l2_demotes: Vec::new(),
+             pending_state_l2_promotes: Vec::new(),
+             free_gdn_slots,
+@@ -1351,4 +1354,6 @@ mod prefix_share_tests;
+ #[cfg(test)]
+ mod short_prompt_chunking_tests;
+ #[cfg(test)]
++mod saved_chats_tests;
++#[cfg(test)]
+ mod state_tier_tests;
+diff --git a/crates/onecat-engine/src/scheduler/prefix.rs b/crates/onecat-engine/src/scheduler/prefix.rs
+index 5297f7c..916f6d8 100644
+--- a/crates/onecat-engine/src/scheduler/prefix.rs
++++ b/crates/onecat-engine/src/scheduler/prefix.rs
+@@ -204,6 +204,7 @@ impl ContinuousScheduler {
+             return;
+         }
+         let has_l2 = self.kv_pool.has_hicache();
++        let saves_chats = self.saved_chats.is_some();
+         let mut cancelled_save_slots = Vec::new();
+         if let Some(ref mut hc) = self.hybrid_cache {
+             for &h in &evicted {
+@@ -237,9 +238,14 @@ impl ContinuousScheduler {
+         for slot in cancelled_save_slots {
+             self.cancel_pending_decode_save_for_dst(slot);
+         }
+-        if !has_l2 && let Some(ref mut l2_st) = self.l2_state_cache {
++        if (!has_l2 || saves_chats)
++            && let Some(ref mut l2_st) = self.l2_state_cache
++        {
+             for &h in &evicted {
+-                l2_st.invalidate(h);
++                // The state in RAM stays useful while its KV block is on the drive.
++                if self.kv_pool.hicache().is_none_or(|l2| !l2.contains(h)) {
++                    l2_st.invalidate(h);
++                }
+             }
+         }
+         self.sync_state_unit_evictions(true);
+@@ -736,7 +742,15 @@ impl ContinuousScheduler {
+                 }
+             };
+ 
+-            let l2_gdn_hit = self.host_state_boundary(&l2_peek);
++            self.forget_continued_chats(&l2_peek.hashes);
++            self.plan_chat_saves(false);
++
++            let mut l2_gdn_hit = self.host_state_boundary(&l2_peek);
++            if let Some((blocks, _)) = l2_gdn_hit
++                && !self.load_saved_chat(&l2_peek.hashes[l2_peek.l1_blocks..blocks])
++            {
++                l2_gdn_hit = None;
++            }
+             let mut l2_attempted = false;
+             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
+                 // Which tier holds the state: HiCache restores it with the KV blocks, the state
+@@ -830,6 +844,7 @@ impl ContinuousScheduler {
+                 if let Some(ref mut st) = self.l2_state_cache {
+                     st.set_protected_hash(None);
+                 }
++                self.unload_saved_chat(&l2_peek.hashes[l2_peek.l1_blocks..l2_total_blocks]);
+             }
+ 
+             let fresh_l1;
+diff --git a/crates/onecat-engine/src/scheduler/saved_chats.rs b/crates/onecat-engine/src/scheduler/saved_chats.rs
+new file mode 100644
+index 0000000..a749f9c
+--- /dev/null
++++ b/crates/onecat-engine/src/scheduler/saved_chats.rs
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! Which chats go to the drive and when: a chat is saved once nobody continued it for a while, so
++//! a running conversation is not written again after every turn.
++
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use onecat_kv::HybridStateKind;
++
++use super::{ActiveSequence, ContinuousScheduler};
++use crate::engine::chat_disk::ChatDisk;
++
++const QUIET: Duration = Duration::from_secs(60);
++/// Shorter chats are read again faster than they are worth the writing.
++const MIN_TOKENS: usize = 8192;
++
++struct QuietChat {
++    hashes: Vec<u64>,
++    /// Blocks of the last prompt. The next turn continues it, but often not the answer behind it.
++    prompt_blocks: usize,
++    since: Instant,
++}
++
++impl QuietChat {
++    fn is_continued_by(&self, hashes: &[u64]) -> bool {
++        let end = self.prompt_blocks - 1;
++        hashes.get(end) == Some(&self.hashes[end])
++    }
++}
++
++pub(super) struct SavedChats {
++    disk: Arc<ChatDisk>,
++    /// Finished and not saved yet, oldest first.
++    quiet: Vec<QuietChat>,
++}
++
++impl ContinuousScheduler {
++    /// Keeps finished chats on `disk`, starting with those saved there before.
++    pub(crate) fn with_saved_chats(mut self, disk: Option<Arc<ChatDisk>>) -> Self {
++        if self.allow_prefix_reuse
++            && self.hybrid_cache.is_some()
++            && !self.kv_pool.has_hicache()
++            && let Some(disk) = disk
++        {
++            let saved: Vec<_> = disk
++                .saved()
++                .iter()
++                .map(|b| (b.slot, b.hash, b.has_state))
++                .collect();
++            self.kv_pool.enable_saved_chats(
++                disk.max_blocks(),
++                disk.block_bytes(),
++                disk.max_states(),
++                &saved,
++            );
++            self.saved_chats = Some(SavedChats {
++                disk,
++                quiet: Vec::new(),
++            });
++        }
++        self
++    }
++
++    pub(super) fn note_finished_chat(&mut self, seq: &ActiveSequence) {
++        if self.saved_chats.is_none() || seq.req.prompt_tokens.len() < MIN_TOKENS {
++            return;
++        }
++        let hashes =
++            self.peek_resident_hashes(&seq.all_tokens, &seq.req.vision_images, seq.req.lora_hash());
++        let prompt_blocks = seq.req.prompt_tokens.len() / self.kv_pool.block_size();
++        self.forget_continued_chats(&hashes);
++        if let Some(ref mut saved) = self.saved_chats
++            && !hashes.is_empty()
++        {
++            saved.quiet.push(QuietChat {
++                prompt_blocks: prompt_blocks.min(hashes.len()),
++                hashes,
++                since: Instant::now(),
++            });
++        }
++    }
++
++    /// Drops the chats that the prompt behind `hashes` continues: its end is saved instead.
++    pub(super) fn forget_continued_chats(&mut self, hashes: &[u64]) {
++        if let Some(ref mut saved) = self.saved_chats {
++            saved.quiet.retain(|chat| !chat.is_continued_by(hashes));
++        }
++    }
++
++    /// Queues the copies for chats that are quiet long enough, or for all of them.
++    pub(crate) fn plan_chat_saves(&mut self, all: bool) {
++        let Some(ref mut saved) = self.saved_chats else {
++            return;
++        };
++        let due = |chat: &mut QuietChat| all || chat.since.elapsed() >= QUIET;
++        let chats: Vec<_> = saved.quiet.extract_if(.., due).collect();
++        // Newest first: at shutdown the time may not be enough for all.
++        for chat in chats.iter().rev() {
++            let end = (1..=chat.hashes.len())
++                .rev()
++                .find_map(|n| Some((n, self.state_to_save(chat.hashes[n - 1])?)));
++            if let Some((blocks, state)) = end {
++                self.kv_pool.plan_save_chat(&chat.hashes[..blocks], &state);
++            }
++        }
++    }
++
++    /// Where the state of `hash` is, unless the copy that puts it there has not run yet.
++    fn state_to_save(&self, hash: u64) -> Option<HybridStateKind> {
++        let promoting = |hash| {
++            let mut ops = self.pending_state_l2_promotes.iter();
++            ops.any(|op| op.block_hash == hash)
++        };
++        let demoting = |hash| {
++            let mut ops = self.pending_state_l2_demotes.iter();
++            ops.any(|op| op.block_hash == hash)
++        };
++        let on_card = self.hybrid_cache.as_ref().and_then(|hc| hc.get(hash));
++        if let Some(entry) = on_card
++            && entry.save_pins == 0
++            && !promoting(hash)
++        {
++            return Some(entry.state.clone());
++        }
++        let in_ram = self.l2_state_cache.as_ref()?.get(hash)?;
++        (!demoting(hash)).then_some(HybridStateKind::HostStateSlot(in_ram.l2_state_slot))
++    }
++
++    /// Reads the part of a chat that is only on the drive, `hashes`, and the state at its end.
++    /// `false` when the drive no longer has it: then the chat is forgotten. Always `true` for
++    /// HiCache in RAM.
++    pub(super) fn load_saved_chat(&mut self, hashes: &[u64]) -> bool {
++        let (Some(saved), Some(end)) = (&self.saved_chats, hashes.last()) else {
++            return true;
++        };
++        let with_state = self
++            .kv_pool
++            .hicache()
++            .is_some_and(|l2| l2.has_gdn_snapshot(*end));
++        let good = self
++            .kv_pool
++            .saved_slots(hashes)
++            .is_some_and(|blocks| saved.disk.load(&blocks, with_state.then_some(*end)));
++        if !good {
++            self.kv_pool.forget_saved(hashes);
++        }
++        good
++    }
++
++    pub(super) fn unload_saved_chat(&self, hashes: &[u64]) {
++        if let Some(ref saved) = self.saved_chats {
++            saved.disk.unload(hashes);
++        }
++    }
++}
+diff --git a/crates/onecat-engine/src/scheduler/saved_chats_tests.rs b/crates/onecat-engine/src/scheduler/saved_chats_tests.rs
+new file mode 100644
+index 0000000..6d335c1
+--- /dev/null
++++ b/crates/onecat-engine/src/scheduler/saved_chats_tests.rs
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! A chat that left memory, or was there before a restart, comes back from the drive.
++
++use std::os::unix::fs::FileExt;
++use std::sync::Arc;
++
++use anyhow::Result;
++use onecat_kv::{HICACHE_DROP_GDN_ONLY_L1_BLOCK, HICACHE_SKIP_KV_EVICT_L1_BLOCK, PagedKvPool};
++
++use super::{ContinuousScheduler, ScheduledStep, ScheduledWork};
++use crate::engine::chat_disk::{ChatDisk, tests::TestDir};
++use crate::request::{CancellationToken, GenerateRequest, SamplingParams};
++use crate::tokenizer::TokenizerDecode;
++
++struct TestTok;
++impl TokenizerDecode for TestTok {
++    fn decode_ids(&self, _: &[u32], _: bool) -> Result<String> {
++        Ok(String::new())
++    }
++    fn id_to_token_str(&self, _: u32) -> Option<String> {
++        None
++    }
++}
++
++const BLOCK_TOKENS: usize = 1024;
++const BYTES: usize = 64;
++
++fn disk(dir: &TestDir) -> Arc<ChatDisk> {
++    Arc::new(ChatDisk::open(&dir.0, 64_000, BYTES, BYTES, "test").unwrap())
++}
++
++fn scheduler(disk: &Arc<ChatDisk>) -> ContinuousScheduler {
++    let kv = PagedKvPool::new(64, BLOCK_TOKENS, true);
++    ContinuousScheduler::new(kv, 8, 4, 16384, 65536, true, 0, 0, vec![999])
++        .with_hybrid_prefix_cache(9, 4)
++        .with_l2_state_cache(8)
++        .with_saved_chats(Some(Arc::clone(disk)))
++}
++
++/// What the card's worker does with the copies of one step.
++fn work(disk: &ChatDisk, step: &ScheduledStep) -> usize {
++    for op in &step.hicache_prefetch_ops {
++        let block = disk.take_block(op.block_hash).expect("loaded before");
++        assert_eq!(block.bytes(), op.block_hash.to_le_bytes().repeat(8));
++        if op.dst_gdn_snapshot_slot.is_some() {
++            disk.take_state(op.block_hash).expect("loaded before");
++        }
++    }
++    step.hicache_prefetch_ops.len()
++}
++
++fn save_all(disk: &ChatDisk, sched: &mut ContinuousScheduler) -> usize {
++    sched.plan_chat_saves(true);
++    let ops = sched.take_hicache_evict_ops();
++    for op in &ops {
++        let bytes = op.block_hash.to_le_bytes().repeat(8);
++        if op.l1_block_id == HICACHE_DROP_GDN_ONLY_L1_BLOCK {
++            disk.drop_state(op.block_hash);
++            continue;
++        }
++        if op.l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK {
++            disk.save_blocks(vec![(op.l2_slot_id, op.block_hash)], bytes.clone());
++        }
++        if op.gdn_snapshot_slot.is_some() || op.src_state_slab_slot.is_some() {
++            disk.save_state(op.block_hash, bytes);
++        }
++    }
++    ops.len()
++}
++
++/// Answers one prompt; returns `(tokens that were not read again, blocks from the drive)`.
++fn ask(sched: &mut ContinuousScheduler, disk: &ChatDisk, prompt: &[i32]) -> (u64, usize) {
++    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
++    let before = sched.prefix_cache_hit_tokens();
++    sched.enqueue(GenerateRequest {
++        lora_adapter: None,
++        id: before + prompt.len() as u64,
++        prompt_tokens: prompt.to_vec(),
++        vision_images: Vec::new(),
++        mrope_positions: None,
++        mrope_position_delta: 0,
++        sampling: SamplingParams {
++            max_tokens: 1,
++            temperature: 0.0,
++            ..SamplingParams::default()
++        },
++        token_mask: None,
++        prefix_leader_id: None,
++        cancel: CancellationToken::new(),
++        tx,
++    });
++    let mut fetched = 0;
++    while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
++        assert!(step.hicache_evict_ops.is_empty(), "nothing is due yet");
++        fetched += work(disk, &step);
++        sched.commit_step(&step, &vec![99; step.seqs.len()], &TestTok);
++    }
++    (sched.prefix_cache_hit_tokens() - before, fetched)
++}
++
++fn prompt(blocks: usize) -> Vec<i32> {
++    (0..(blocks * BLOCK_TOKENS) as i32 + 5).collect()
++}
++
++#[test]
++fn a_chat_is_found_on_the_drive_after_a_restart() {
++    let dir = TestDir::new("sched-restart");
++    {
++        let disk = disk(&dir);
++        let mut sched = scheduler(&disk);
++        assert_eq!(ask(&mut sched, &disk, &prompt(10)), (0, 0));
++        sched.plan_chat_saves(false);
++        assert!(sched.take_hicache_evict_ops().is_empty(), "not quiet yet");
++        assert_eq!(save_all(&disk, &mut sched), 11, "10 blocks and the state");
++        assert_eq!(save_all(&disk, &mut sched), 0);
++    }
++    let disk = disk(&dir);
++    let mut sched = scheduler(&disk);
++    let kept = (10 * BLOCK_TOKENS) as u64;
++    assert_eq!(ask(&mut sched, &disk, &prompt(12)), (kept, 10));
++    assert_eq!(save_all(&disk, &mut sched), 3, "2 new blocks and the state");
++}
++
++#[test]
++fn a_continued_chat_is_saved_once_and_a_short_one_never() {
++    let dir = TestDir::new("sched-continued");
++    let disk = disk(&dir);
++    let mut sched = scheduler(&disk);
++    ask(&mut sched, &disk, &prompt(9));
++    ask(&mut sched, &disk, &prompt(12));
++    assert_eq!(save_all(&disk, &mut sched), 13);
++    let short: Vec<i32> = (50_000..53_000).collect();
++    ask(&mut sched, &disk, &short);
++    assert_eq!(save_all(&disk, &mut sched), 0);
++}
++
++#[test]
++fn a_damaged_chat_is_read_again_and_saved_again() {
++    let dir = TestDir::new("sched-damaged");
++    {
++        let disk = disk(&dir);
++        let mut sched = scheduler(&disk);
++        ask(&mut sched, &disk, &prompt(10));
++        save_all(&disk, &mut sched);
++    }
++    std::fs::File::options()
++        .write(true)
++        .open(dir.0.join("blocks.bin"))
++        .unwrap()
++        .write_all_at(&[1, 2, 3], 5)
++        .unwrap();
++    let disk = disk(&dir);
++    let mut sched = scheduler(&disk);
++    assert_eq!(ask(&mut sched, &disk, &prompt(10)), (0, 0));
++    assert_eq!(save_all(&disk, &mut sched), 11);
++}
+diff --git a/crates/onecat-kv/src/block_pool.rs b/crates/onecat-kv/src/block_pool.rs
+index 6b5cfd5..8ed2a77 100644
+--- a/crates/onecat-kv/src/block_pool.rs
++++ b/crates/onecat-kv/src/block_pool.rs
+@@ -65,6 +65,8 @@ pub struct PagedKvPool {
+     pub(crate) radix: UnifiedRadixCache,
+     /// Optional L2 pinned CPU RAM HiCache storing evicted L1 blocks + GDN boundary snapshots.
+     pub(crate) hicache: Option<L2HostHiCache>,
++    /// HiCache is a drive that gets whole chats (`saved_prefix.rs`), not every block the card drops.
++    pub(crate) saves_whole_chats: bool,
+     /// Queued L1 -> L2 DMA eviction ops awaiting async D2H execution.
+     pub(crate) pending_evict_ops: Vec<HiCacheEvictOp>,
+     /// Queued L2 -> L1 DMA prefetch ops awaiting async H2D execution.
+@@ -110,6 +112,7 @@ impl PagedKvPool {
+             free_unhashed_count: num_blocks,
+             radix: UnifiedRadixCache::new(),
+             hicache: None,
++            saves_whole_chats: false,
+             pending_evict_ops: Vec::new(),
+             pending_prefetch_ops: Vec::new(),
+             evicted_hashes: Vec::new(),
+@@ -217,6 +220,7 @@ impl PagedKvPool {
+         let reclaimed = evicted.block_ids.len();
+         for (&ev_hash, &phys_id) in evicted.hashes.iter().zip(evicted.block_ids.iter()) {
+             if allow_l2_offload
++                && !self.saves_whole_chats
+                 && let Some(ref mut l2) = self.hicache
+                 && let Some(op) = l2.record_evict(ev_hash, phys_id as usize, None, None)
+             {
+@@ -803,6 +807,7 @@ impl PagedKvPool {
+             return false;
+         };
+         if let Some(&ev_hash) = evicted.hashes.first()
++            && !self.saves_whole_chats
+             && let Some(ref mut l2) = self.hicache
+             && let Some(op) = l2.record_evict(ev_hash, id as usize, None, None)
+         {
+diff --git a/crates/onecat-kv/src/hicache.rs b/crates/onecat-kv/src/hicache.rs
+index c775107..e549621 100644
+--- a/crates/onecat-kv/src/hicache.rs
++++ b/crates/onecat-kv/src/hicache.rs
+@@ -689,22 +689,30 @@ impl L2HostHiCache {
+                 self.gdn_snapshot_order.push_back(h);
+                 continue;
+             }
+-            let payload_bytes = entry.gdn_payload.as_ref().map_or(0, Vec::len);
+-            let slot_id = entry.slot_id;
+-            entry.gdn_snapshot_slot = None;
+-            entry.gdn_payload = None;
+-            self.l2_bytes_used = self.l2_bytes_used.saturating_sub(payload_bytes);
+-            self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
+-            self.pending_gdn_drops.push(HiCacheEvictOp {
+-                block_hash: h,
+-                l1_block_id: HICACHE_DROP_GDN_ONLY_L1_BLOCK,
+-                l2_slot_id: slot_id,
+-                gdn_snapshot_slot: None,
+-                src_state_slab_slot: None,
+-            });
++            self.drop_gdn_snapshot(h);
+         }
+     }
+ 
++    /// Takes the state off `block_hash` and tells the worker to let go of its copy.
++    fn drop_gdn_snapshot(&mut self, block_hash: u64) {
++        let Some(entry) = self.entries.get_mut(&block_hash).filter(|e| e.has_gdn()) else {
++            return;
++        };
++        let payload_bytes = entry.gdn_payload.as_ref().map_or(0, Vec::len);
++        let slot_id = entry.slot_id;
++        entry.gdn_snapshot_slot = None;
++        entry.gdn_payload = None;
++        self.l2_bytes_used = self.l2_bytes_used.saturating_sub(payload_bytes);
++        self.gdn_snapshot_count = self.gdn_snapshot_count.saturating_sub(1);
++        self.pending_gdn_drops.push(HiCacheEvictOp {
++            block_hash,
++            l1_block_id: HICACHE_DROP_GDN_ONLY_L1_BLOCK,
++            l2_slot_id: slot_id,
++            gdn_snapshot_slot: None,
++            src_state_slab_slot: None,
++        });
++    }
++
+     fn maybe_compact_lru(&mut self) {
+         let threshold = self.entries.len().max(16).saturating_mul(4);
+         if self.lru_queue.len() <= threshold {
+@@ -727,6 +735,9 @@ impl L2HostHiCache {
+     }
+ }
+ 
++#[path = "saved_prefix.rs"]
++mod saved_prefix;
++
+ #[cfg(test)]
+ #[path = "hicache_tests.rs"]
+ mod tests;
+diff --git a/crates/onecat-kv/src/hicache_pool.rs b/crates/onecat-kv/src/hicache_pool.rs
+index e065856..25f8d98 100644
+--- a/crates/onecat-kv/src/hicache_pool.rs
++++ b/crates/onecat-kv/src/hicache_pool.rs
+@@ -126,6 +126,9 @@ impl PagedKvPool {
+         gdn_snapshot_slot: usize,
+         gdn_payload: Option<Vec<u8>>,
+     ) -> bool {
++        if self.saves_whole_chats {
++            return false;
++        }
+         let Some(ref mut l2) = self.hicache else {
+             return false;
+         };
+@@ -168,6 +171,9 @@ impl PagedKvPool {
+         block_hash: u64,
+         state_slab_slot: usize,
+     ) -> bool {
++        if self.saves_whole_chats {
++            return false;
++        }
+         let Some(ref mut l2) = self.hicache else {
+             return false;
+         };
+diff --git a/crates/onecat-kv/src/pd_reserve.rs b/crates/onecat-kv/src/pd_reserve.rs
+index a9f8595..f05dc39 100644
+--- a/crates/onecat-kv/src/pd_reserve.rs
++++ b/crates/onecat-kv/src/pd_reserve.rs
+@@ -57,6 +57,7 @@ impl PagedKvPool {
+             return false;
+         };
+         if let Some(&ev_hash) = evicted.hashes.first()
++            && !self.saves_whole_chats
+             && let Some(ref mut l2) = self.hicache
+             && let Some(op) = l2.record_evict(ev_hash, id as usize, None, None)
+         {
+diff --git a/crates/onecat-kv/src/saved_prefix.rs b/crates/onecat-kv/src/saved_prefix.rs
+new file mode 100644
+index 0000000..7b2b15c
+--- /dev/null
++++ b/crates/onecat-kv/src/saved_prefix.rs
+@@ -0,0 +1,223 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! HiCache kept on a drive instead of in RAM: whole chats are saved once they went quiet, not
++//! block by block as the card runs out of room, and the directory is filled again after a restart.
++
++use super::{HiCacheEvictOp, L2BlockEntry, L2HostHiCache};
++use crate::block_pool::PagedKvPool;
++use crate::hicache::HICACHE_SKIP_KV_EVICT_L1_BLOCK;
++use crate::prefix_state::HybridStateKind;
++
++/// Saved states kept per chat: its newest one and the turn before, for an edited last message.
++const STATES_PER_CHAT: usize = 2;
++
++impl L2HostHiCache {
++    /// Fills an empty directory with blocks saved earlier, as `(slot, hash, has_state)`, oldest first.
++    fn restore(&mut self, saved: &[(usize, u64, bool)]) {
++        let used: std::collections::HashSet<usize> = saved.iter().map(|s| s.0).collect();
++        self.next_slot_id = used.iter().max().map_or(0, |s| s + 1);
++        self.free_slots = (0..self.next_slot_id).filter(|s| !used.contains(s)).collect();
++        for &(slot_id, hash, has_state) in saved {
++            let generation = self.bump_gen();
++            let entry = L2BlockEntry {
++                slot_id,
++                dcp_shard: 0,
++                kv_bytes: self.bytes_per_block,
++                gdn_snapshot_slot: has_state.then_some(usize::MAX),
++                gdn_payload: None,
++                generation,
++                last_tick: self.bump_tick(),
++                hit_count: 0,
++                in_flight_pins: 0,
++            };
++            self.entries.insert(hash, entry);
++            self.l2_bytes_used += self.bytes_per_block;
++            self.lru_queue.push_back((hash, generation));
++            if has_state {
++                self.record_new_gdn_snapshot(hash);
++            }
++        }
++    }
++
++    /// Drops all but the newest [`STATES_PER_CHAT`] states along one chat.
++    fn drop_older_states(&mut self, chat: &[u64]) {
++        let mut kept = 0;
++        for &hash in chat.iter().rev() {
++            if self.has_gdn_snapshot(hash) {
++                kept += 1;
++                if kept > STATES_PER_CHAT {
++                    self.drop_gdn_snapshot(hash);
++                }
++            }
++        }
++    }
++}
++
++impl PagedKvPool {
++    /// Uses HiCache as the directory of a drive with room for `max_blocks` and `max_states`.
++    pub fn enable_saved_chats(
++        &mut self,
++        max_blocks: usize,
++        block_bytes: usize,
++        max_states: usize,
++        saved: &[(usize, u64, bool)],
++    ) {
++        self.enable_hicache(max_blocks * block_bytes, block_bytes);
++        self.set_hicache_max_gdn_snapshots(max_states);
++        self.saves_whole_chats = true;
++        if let Some(ref mut l2) = self.hicache {
++            l2.restore(saved);
++        }
++    }
++
++    /// Queues the copies that save the chat `hashes`, all of them on the card, with the state at its
++    /// end. Blocks saved before are not written again. Queues nothing when it can't fit.
++    pub fn plan_save_chat(&mut self, hashes: &[u64], state: &HybridStateKind) {
++        let Some(&end) = hashes.last() else {
++            return;
++        };
++        let (gdn_snapshot_slot, src_state_slab_slot) = match *state {
++            HybridStateKind::GdnSlot(slot) if slot >= 0 => (Some(slot as usize), None),
++            HybridStateKind::HostStateSlot(slot) => (None, Some(slot)),
++            _ => return,
++        };
++        let on_card = self.radix.match_and_pin(hashes, hashes.len());
++        if let Some(leaf) = on_card.last_node {
++            self.radix.dec_lock_ref(leaf);
++        }
++        let Some(l2) = self.hicache.as_mut() else {
++            return;
++        };
++        if on_card.blocks.len() != hashes.len()
++            || hashes.len() > l2.max_slots()
++            || l2.has_gdn_snapshot(end)
++        {
++            return;
++        }
++        let ops = &mut self.pending_evict_ops;
++        for (&hash, &block) in hashes.iter().zip(&on_card.blocks) {
++            ops.extend(l2.record_evict(hash, block as usize, None, None));
++        }
++        // Fails only when blocks being read right now leave no room; the blocks stay useful.
++        if let Some(l2_slot_id) = l2.slot_of(end)
++            && l2.attach_gdn_snapshot(end, usize::MAX, None)
++        {
++            ops.push(HiCacheEvictOp {
++                block_hash: end,
++                l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
++                l2_slot_id,
++                gdn_snapshot_slot,
++                src_state_slab_slot,
++            });
++            l2.drop_older_states(hashes);
++        }
++    }
++
++    /// Slots of `hashes` in the directory; `None` when one is missing.
++    pub fn saved_slots(&self, hashes: &[u64]) -> Option<Vec<(usize, u64)>> {
++        let l2 = self.hicache.as_ref()?;
++        hashes.iter().map(|&h| l2.slot_of(h).map(|slot| (slot, h))).collect()
++    }
++
++    /// Forgets saved blocks that turned out to be unreadable.
++    pub fn forget_saved(&mut self, hashes: &[u64]) {
++        if let Some(ref mut l2) = self.hicache {
++            for &hash in hashes {
++                l2.remove(hash);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn save(pool: &mut PagedKvPool, chat: &[u64], state: HybridStateKind) -> Vec<HiCacheEvictOp> {
++        pool.plan_save_chat(chat, &state);
++        pool.take_evict_ops()
++    }
++
++    fn pool() -> PagedKvPool {
++        let mut pool = PagedKvPool::new(16, 4, true);
++        pool.enable_state_unit_eviction();
++        pool
++    }
++
++    /// Puts a chat of `tokens` on the card and returns its hashes.
++    fn chat(pool: &mut PagedKvPool, id: u64, tokens: &[i32]) -> Vec<u64> {
++        pool.register_sequence(id, tokens, true).unwrap();
++        pool.append_slots(id, tokens.len() - pool.seq_len(id)).unwrap();
++        pool.commit_prefix_blocks(id, tokens);
++        pool.free_sequence(id);
++        pool.compute_block_hashes(tokens)
++    }
++
++    #[test]
++    fn saves_a_chat_once_and_then_only_what_is_new() {
++        let mut pool = pool();
++        pool.enable_saved_chats(32, 10, 8, &[]);
++        let tokens: Vec<i32> = (0..24).collect();
++        let first = chat(&mut pool, 1, &tokens[..16]);
++        let ops = save(&mut pool, &first, HybridStateKind::GdnSlot(3));
++        assert_eq!(ops.len(), 5, "4 blocks and the state");
++        assert_eq!(ops[4].gdn_snapshot_slot, Some(3));
++        assert!(save(&mut pool, &first, HybridStateKind::GdnSlot(3)).is_empty());
++
++        let longer = chat(&mut pool, 2, &tokens);
++        let ops = save(&mut pool, &longer, HybridStateKind::HostStateSlot(1));
++        assert_eq!(ops.len(), 3, "2 new blocks and the new state");
++        assert_eq!(ops[2].src_state_slab_slot, Some(1));
++        assert_eq!(ops[2].gdn_snapshot_slot, None);
++    }
++
++    #[test]
++    fn keeps_two_states_per_chat() {
++        let mut pool = pool();
++        pool.enable_saved_chats(32, 10, 8, &[]);
++        let tokens: Vec<i32> = (0..24).collect();
++        let hashes = chat(&mut pool, 1, &tokens);
++        for end in [2, 4] {
++            save(&mut pool, &hashes[..end], HybridStateKind::GdnSlot(1));
++        }
++        let ops = save(&mut pool, &hashes, HybridStateKind::GdnSlot(1));
++        assert_eq!(ops[0].l1_block_id, crate::HICACHE_DROP_GDN_ONLY_L1_BLOCK);
++        assert_eq!(ops[0].block_hash, hashes[1]);
++        let l2 = pool.hicache().unwrap();
++        assert!(!l2.has_gdn_snapshot(hashes[1]));
++        assert!(l2.has_gdn_snapshot(hashes[3]) && l2.has_gdn_snapshot(hashes[5]));
++    }
++
++    #[test]
++    fn a_full_card_writes_nothing_by_itself() {
++        let mut pool = pool();
++        pool.enable_saved_chats(32, 10, 8, &[]);
++        for id in 0..4 {
++            let base = id * 1000;
++            chat(&mut pool, id as u64, &(base..base + 32).collect::<Vec<i32>>());
++        }
++        assert!(pool.take_evict_ops().is_empty());
++        assert_eq!(pool.l2_cached_blocks(), 0);
++    }
++
++    #[test]
++    fn a_saved_chat_is_found_after_a_restart_and_its_slots_are_not_given_out() {
++        let tokens: Vec<i32> = (0..17).collect();
++        let hashes = pool().compute_block_hashes(&tokens);
++        let saved: Vec<_> = hashes.iter().enumerate().map(|(i, &h)| (i * 2, h, i == 3)).collect();
++        let mut pool = self::pool();
++        pool.enable_saved_chats(32, 10, 8, &saved);
++        let found = pool.peek_prefix_with_l2(&tokens);
++        assert_eq!((found.l1_blocks, found.l2_blocks), (0, 4));
++        assert!(pool.hicache().unwrap().has_gdn_snapshot(hashes[3]));
++        assert_eq!(pool.saved_slots(&hashes).unwrap()[3], (6, hashes[3]));
++
++        let other = chat(&mut pool, 1, &(100..132).collect::<Vec<i32>>());
++        let ops = save(&mut pool, &other, HybridStateKind::GdnSlot(1));
++        assert!(ops[..8].iter().all(|op| ![0, 2, 4, 6].contains(&op.l2_slot_id)));
++
++        pool.forget_saved(&hashes[1..2]);
++        assert_eq!(pool.peek_prefix_with_l2(&tokens).l2_blocks, 1);
++        assert!(pool.saved_slots(&hashes).is_none());
++    }
++}
+diff --git a/crates/onecat-weights/src/cache.rs b/crates/onecat-weights/src/cache.rs
+index 408a6a6..0744351 100644
+--- a/crates/onecat-weights/src/cache.rs
++++ b/crates/onecat-weights/src/cache.rs
+@@ -393,7 +393,7 @@ pub struct PackCacheLock {
+ }
+ 
+ #[cfg(unix)]
+-pub(crate) fn available_disk_bytes(path: &Path) -> Option<u64> {
++pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+     use std::ffi::CString;
+     use std::os::unix::ffi::OsStrExt;
+     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+@@ -411,7 +411,7 @@ pub(crate) fn available_disk_bytes(path: &Path) -> Option<u64> {
+ }
+ 
+ #[cfg(not(unix))]
+-pub(crate) fn available_disk_bytes(_path: &Path) -> Option<u64> {
++pub fn available_disk_bytes(_path: &Path) -> Option<u64> {
+     None
+ }
+ 

@@ -1,0 +1,502 @@
+diff --git a/crates/onecat-engine/src/engine/chat_disk.rs b/crates/onecat-engine/src/engine/chat_disk.rs
+index 2fbd0f5..e9d94d3 100644
+--- a/crates/onecat-engine/src/engine/chat_disk.rs
++++ b/crates/onecat-engine/src/engine/chat_disk.rs
+@@ -287,6 +287,8 @@ pub(crate) struct ChatDisk {
+     max_blocks: usize,
+     loaded_blocks: Mutex<HashMap<u64, Loaded>>,
+     loaded_states: Mutex<HashMap<u64, Loaded>>,
++    /// A chat being read before its turn, and its blocks.
++    ahead: Mutex<Option<(Vec<u64>, JoinHandle<bool>)>>,
+     jobs: Option<SyncSender<Job>>,
+     writer: Option<JoinHandle<()>>,
+     /// Held locked for as long as this process uses the folder.
+@@ -382,6 +384,7 @@ impl ChatDisk {
+             max_blocks,
+             loaded_blocks: Mutex::default(),
+             loaded_states: Mutex::default(),
++            ahead: Mutex::default(),
+             jobs: Some(jobs),
+             writer: Some(writer),
+             _lock: lock,
+@@ -440,6 +443,42 @@ impl ChatDisk {
+     /// Reads a chat into memory and checks it: `blocks` as `(slot, hash)` and the state saved for
+     /// the hash `state`. `false` when any of it is missing or damaged; then nothing stays loaded.
+     pub(crate) fn load(&self, blocks: &[(usize, u64)], state: Option<u64>) -> bool {
++        let ahead = self.ahead.lock().take();
++        if let Some((read, thread)) = ahead {
++            let good = thread.join().unwrap_or(false);
++            let needed: std::collections::HashSet<u64> = blocks.iter().map(|b| b.1).collect();
++            let has_state = |hash| self.loaded_states.lock().contains_key(&hash);
++            if good && needed.iter().all(|hash| read.contains(hash)) && state.is_none_or(has_state) {
++                let rest: Vec<u64> = read.into_iter().filter(|h| !needed.contains(h)).collect();
++                self.unload(&rest);
++                return true;
++            }
++            self.unload(&read);
++        }
++        self.read(blocks, state)
++    }
++
++    /// Starts [`Self::load`] on another thread. Another chat read ahead makes room for it.
++    pub(crate) fn load_ahead(self: &Arc<Self>, blocks: Vec<(usize, u64)>, state: Option<u64>) {
++        let mut ahead = self.ahead.lock();
++        let hashes: Vec<u64> = blocks.iter().map(|b| b.1).collect();
++        if let Some((read, thread)) = ahead.take() {
++            if read == hashes || !thread.is_finished() {
++                *ahead = Some((read, thread));
++                return;
++            }
++            let _ = thread.join();
++            self.unload(&read);
++        }
++        let disk = Arc::clone(self);
++        let work = move || disk.read(&blocks, state);
++        match std::thread::Builder::new().name("chat-ahead".into()).spawn(work) {
++            Ok(thread) => *ahead = Some((hashes, thread)),
++            Err(e) => warn!(error = %e, "a chat was not read ahead"),
++        }
++    }
++
++    fn read(&self, blocks: &[(usize, u64)], state: Option<u64>) -> bool {
+         let start = Instant::now();
+         let sh = &self.shared;
+         let mut waiting = sh.waiting.lock();
+diff --git a/crates/onecat-engine/src/engine/host_kv_slab.rs b/crates/onecat-engine/src/engine/host_kv_slab.rs
+index 004c43a..0f703d5 100644
+--- a/crates/onecat-engine/src/engine/host_kv_slab.rs
++++ b/crates/onecat-engine/src/engine/host_kv_slab.rs
+@@ -210,6 +210,8 @@ impl SchedulerRebuildConfig {
+         .with_model_family(self.model_family)
+         .with_spec_dynamic(self.spec_dynamic)
+         .with_ngram_prefix_seed(self.uses_ngram_drafter && active_mtp_steps > 0);
++        scheduler =
++            scheduler.with_turns(std::env::var("ONECAT_TAKE_TURNS").is_ok_and(|v| v == "1"));
+         if allow_prefix_reuse && self.has_gdn && num_gdn_prefix_slots > 0 {
+             let policy = SparseCheckpointPolicy::sparse_default()
+                 .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
+diff --git a/crates/onecat-engine/src/scheduler/batch.rs b/crates/onecat-engine/src/scheduler/batch.rs
+index dcf895a..771fb34 100644
+--- a/crates/onecat-engine/src/scheduler/batch.rs
++++ b/crates/onecat-engine/src/scheduler/batch.rs
+@@ -76,7 +76,8 @@ impl ContinuousScheduler {
+                 || (self.policy.pp_stages() <= 1 && prefill_left <= remaining_budget)
+                 || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
+         );
+-        for idx in prefill_order {
++        let first = self.first_to_step();
++        for idx in prefill_order.into_iter().filter(|&idx| idx >= first) {
+             if !self.running[idx].is_prefilling() || remaining_budget == 0 {
+                 continue;
+             }
+@@ -341,7 +342,7 @@ impl ContinuousScheduler {
+         let mut candidates: Vec<(usize, Vec<i32>)> = Vec::new();
+         let mut remaining_budget = self.prefill_chunk;
+ 
+-        for idx in 0..self.running.len() {
++        for idx in self.first_to_step()..self.running.len() {
+             if remaining_budget < 2 {
+                 break;
+             }
+diff --git a/crates/onecat-engine/src/scheduler/mod.rs b/crates/onecat-engine/src/scheduler/mod.rs
+index 9a4eb02..4c02b3e 100644
+--- a/crates/onecat-engine/src/scheduler/mod.rs
++++ b/crates/onecat-engine/src/scheduler/mod.rs
+@@ -25,6 +25,7 @@ mod saved_chats;
+ pub(crate) use saved_chats::SaveChats;
+ mod spec_cost;
+ mod tail_snapshot;
++mod turns;
+ mod vision_prefix;
+ 
+ use std::collections::{HashMap, VecDeque};
+@@ -282,6 +283,7 @@ pub struct ContinuousScheduler {
+     pub(super) hybrid_cache: Option<HybridPrefixCache>,
+     pub(super) l2_state_cache: Option<L2StateCache>,
+     saved_chats: Option<saved_chats::SavedChats>,
++    turns: Option<turns::Turns>,
+     pub(super) pending_state_l2_demotes: Vec<StateL2DemoteOp>,
+     pub(super) pending_state_l2_promotes: Vec<StateL2PromoteOp>,
+     pub(super) free_gdn_slots: VecDeque<i32>,
+@@ -377,6 +379,7 @@ impl ContinuousScheduler {
+             hybrid_cache: None,
+             l2_state_cache: None,
+             saved_chats: None,
++            turns: None,
+             pending_state_l2_demotes: Vec::new(),
+             pending_state_l2_promotes: Vec::new(),
+             free_gdn_slots,
+@@ -1089,7 +1092,11 @@ impl ContinuousScheduler {
+             && !self.free_gdn_slots.is_empty()
+             && !self.waiting.is_empty()
+         {
+-            let Some(best_idx) = self.select_next_waiting_idx() else {
++            let next = match self.turns {
++                Some(_) => self.next_turn(),
++                None => self.select_next_waiting_idx(),
++            };
++            let Some(best_idx) = next else {
+                 // An idle engine takes no step that would make the copies and free their blocks.
+                 if self.running.is_empty()
+                     && !self.has_active_lane_jobs()
+@@ -1267,9 +1274,9 @@ impl ContinuousScheduler {
+         }
+ 
+         // Strict Pure Prefill / Pure Jump-Forward / Pure MTP / Pure Decode phase separation!
+-        let any_prefilling = self.running.iter().any(|s| s.is_prefilling());
+-        if any_prefilling {
+-            let mixed = self.running.iter().any(|s| !s.is_prefilling());
++        let stepping = &self.running[self.first_to_step()..];
++        if stepping.iter().any(|s| s.is_prefilling()) {
++            let mixed = stepping.iter().any(|s| !s.is_prefilling());
+             if mixed
+                 && self.decoders_fit()
+                 && self
+diff --git a/crates/onecat-engine/src/scheduler/policy.rs b/crates/onecat-engine/src/scheduler/policy.rs
+index d153be9..ecbaaec 100644
+--- a/crates/onecat-engine/src/scheduler/policy.rs
++++ b/crates/onecat-engine/src/scheduler/policy.rs
+@@ -931,7 +931,7 @@ impl ContinuousScheduler {
+     pub(super) fn next_decode(&mut self) -> Option<ScheduledWork> {
+         let mut draft = Vec::new();
+         let mut ordinary = Vec::new();
+-        for (idx, seq) in self.running.iter().enumerate() {
++        for (idx, seq) in self.running.iter().enumerate().skip(self.first_to_step()) {
+             if seq.is_prefilling() {
+                 continue;
+             }
+diff --git a/crates/onecat-engine/src/scheduler/prefix.rs b/crates/onecat-engine/src/scheduler/prefix.rs
+index 6e3b8c4..6bec31a 100644
+--- a/crates/onecat-engine/src/scheduler/prefix.rs
++++ b/crates/onecat-engine/src/scheduler/prefix.rs
+@@ -392,6 +392,18 @@ impl ContinuousScheduler {
+             })
+     }
+ 
++    /// Blocks of a prompt that are not read again: up to the furthest state.
++    pub(super) fn blocks_with_state(&self, m: &PrefixL2Match) -> usize {
++        let on_card = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
++        self.host_state_boundary(m).map_or(on_card, |(blocks, _)| blocks)
++    }
++
++    /// Which of the blocks of `m` a saved chat brings from the drive.
++    pub(super) fn saved_part(&self, m: &PrefixL2Match) -> Option<std::ops::Range<usize>> {
++        let (blocks, _) = self.host_state_boundary(m)?;
++        Some(m.l1_blocks.min(blocks - 1)..blocks)
++    }
++
+     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
+     /// L1 GPU hits strictly outrank L2 warm hits, and L2 warm hits strictly outrank cold prompts.
+     fn waiting_lpm_score(&self, req: &GenerateRequest) -> (usize, usize, usize) {
+diff --git a/crates/onecat-engine/src/scheduler/saved_chats.rs b/crates/onecat-engine/src/scheduler/saved_chats.rs
+index 14f157d..02c127d 100644
+--- a/crates/onecat-engine/src/scheduler/saved_chats.rs
++++ b/crates/onecat-engine/src/scheduler/saved_chats.rs
+@@ -220,6 +220,18 @@ impl ContinuousScheduler {
+         good
+     }
+ 
++    /// [`Self::load_saved_chat`] on another thread, for a chat whose turn comes next.
++    pub(super) fn read_saved_chat_ahead(&self, hashes: &[u64]) {
++        let (Some(saved), Some(end)) = (&self.saved_chats, hashes.last()) else {
++            return;
++        };
++        let l2 = self.kv_pool.hicache();
++        let with_state = l2.is_some_and(|l2| l2.has_gdn_snapshot(*end));
++        if let Some(blocks) = self.kv_pool.saved_slots(hashes) {
++            saved.disk.load_ahead(blocks, with_state.then_some(*end));
++        }
++    }
++
+     pub(super) fn unload_saved_chat(&self, hashes: &[u64]) {
+         if let Some(ref saved) = self.saved_chats {
+             saved.disk.unload(hashes);
+diff --git a/crates/onecat-engine/src/scheduler/turns.rs b/crates/onecat-engine/src/scheduler/turns.rs
+new file mode 100644
+index 0000000..0e23b95
+--- /dev/null
++++ b/crates/onecat-engine/src/scheduler/turns.rs
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! Taking turns: many people, one answer at a time (`ONECAT_TAKE_TURNS=1`, needs two active slots).
++//!
++//! The request with the least text left to read goes next, and waiting makes any request more
++//! urgent. A short one also cuts in on a long read or a long answer: that one keeps its slot, its
++//! blocks and its state, so it goes on where it stopped. Nothing runs side by side: only the
++//! newest running request gets steps. While an answer is written, the next chat is read from the
++//! drive.
++
++use std::time::{Duration, Instant};
++
++use tracing::info;
++
++use super::{ActiveSequence, ContinuousScheduler};
++use crate::request::GenerateRequest;
++
++/// Most tokens left to read of a request that may cut in.
++const SHORT_TOKENS: usize = 4096;
++/// An answer can be cut in on once it is this long.
++const LONG_ANSWER_TOKENS: usize = 256;
++/// How often one request is passed over at most.
++const MAX_PASSES: usize = 8;
++/// After this wait, twice as much left to read counts the same.
++const WAIT_HALVES: Duration = Duration::from_secs(30);
++/// Looking through the waiting requests at every step would slow the answer down.
++const LOOK_EVERY: Duration = Duration::from_millis(250);
++
++#[derive(Default)]
++pub(super) struct Turns {
++    looked_at: Option<Instant>,
++    /// The request that was cut in on last, and how often.
++    passed_over: (u64, usize),
++}
++
++impl ContinuousScheduler {
++    pub(crate) fn with_turns(mut self, on: bool) -> Self {
++        self.turns = (on && self.max_concurrency > 1).then(Turns::default);
++        self
++    }
++
++    /// Where the running requests start that get steps now.
++    pub(super) fn first_to_step(&self) -> usize {
++        self.turns.as_ref().map_or(0, |_| self.running.len().saturating_sub(1))
++    }
++
++    fn can_be_passed_over(&self, seq: &ActiveSequence) -> bool {
++        let Some(turns) = &self.turns else {
++            return false;
++        };
++        let (id, passes) = turns.passed_over;
++        if id == seq.req.id && passes >= MAX_PASSES {
++            return false;
++        }
++        if seq.is_prefilling() {
++            seq.req.prompt_tokens.len() - seq.prompt_processed > SHORT_TOKENS
++        } else {
++            seq.generated_tokens.len() >= LONG_ANSWER_TOKENS
++        }
++    }
++
++    fn tokens_left_to_read(&self, req: &GenerateRequest) -> usize {
++        let found =
++            self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
++        let kept = self.blocks_with_state(&found);
++        req.prompt_tokens.len() - (kept * self.kv_pool.block_size()).min(req.prompt_tokens.len())
++    }
++
++    /// Which waiting request starts now, if any.
++    pub(super) fn next_turn(&mut self) -> Option<usize> {
++        let turns = self.turns.as_mut()?;
++        if self.waiting.is_empty() || self.running.len() > 1 {
++            return None;
++        }
++        if !self.running.is_empty() {
++            if turns.looked_at.is_some_and(|at| at.elapsed() < LOOK_EVERY) {
++                return None;
++            }
++            turns.looked_at = Some(Instant::now());
++        }
++        let waiting = self.waiting.iter().enumerate();
++        let (idx, left, _) = waiting
++            .filter(|(_, w)| !self.is_waiting_on_prefix_leader(w) && self.can_admit_request(&w.req))
++            .map(|(idx, w)| {
++                let left = self.tokens_left_to_read(&w.req);
++                let waits = w.enqueued_at.elapsed().as_secs_f64() / WAIT_HALVES.as_secs_f64();
++                (idx, left, left.max(1) as f64 / waits.min(64.0).exp2())
++            })
++            .min_by(|a, b| a.2.total_cmp(&b.2))?;
++        let Some(now) = self.running.first() else {
++            return Some(idx);
++        };
++        if left > SHORT_TOKENS || !self.can_be_passed_over(now) {
++            if !now.is_prefilling() {
++                self.read_ahead(idx);
++            }
++            return None;
++        }
++        let id = now.req.id;
++        let turns = self.turns.as_mut()?;
++        // Once it is done, the next one may follow at once.
++        turns.looked_at = None;
++        let passes = if turns.passed_over.0 == id { turns.passed_over.1 + 1 } else { 1 };
++        turns.passed_over = (id, passes);
++        info!(id, passes, left, waiting = self.waiting.len(), "a short request cuts in");
++        Some(idx)
++    }
++
++    /// Starts reading the part of a waiting chat that is only on the drive.
++    fn read_ahead(&self, idx: usize) {
++        let req = &self.waiting[idx].req;
++        let found =
++            self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
++        if let Some(blocks) = self.saved_part(&found) {
++            self.read_saved_chat_ahead(&found.hashes[blocks]);
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "turns_tests.rs"]
++mod tests;
+diff --git a/crates/onecat-engine/src/scheduler/turns_tests.rs b/crates/onecat-engine/src/scheduler/turns_tests.rs
+new file mode 100644
+index 0000000..6935ffe
+--- /dev/null
++++ b/crates/onecat-engine/src/scheduler/turns_tests.rs
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++use std::sync::Arc;
++
++use onecat_kv::PagedKvPool;
++use tokio::sync::mpsc;
++
++use super::super::{ContinuousScheduler, ScheduledWork};
++use super::{LONG_ANSWER_TOKENS, LOOK_EVERY, MAX_PASSES};
++use crate::engine::chat_disk::ChatDisk;
++use crate::engine::chat_disk::tests::TestDir;
++use crate::request::{CancellationToken, GenerateRequest, SamplingParams};
++use crate::tokenizer::TokenizerDecode;
++
++const BLOCK: usize = 1024;
++const CHUNK: usize = 2048;
++
++struct NoText;
++impl TokenizerDecode for NoText {
++    fn decode_ids(&self, _: &[u32], _: bool) -> anyhow::Result<String> {
++        Ok(String::new())
++    }
++    fn id_to_token_str(&self, _: u32) -> Option<String> {
++        None
++    }
++}
++
++fn turns() -> ContinuousScheduler {
++    let kv = PagedKvPool::new(400, BLOCK, true);
++    ContinuousScheduler::new(kv, 8, 2, CHUNK, 262_144, true, 0, 0, vec![999])
++        .with_hybrid_prefix_cache(5, 3)
++        .with_turns(true)
++}
++
++/// Adds a request with a text of its own.
++fn add(s: &mut ContinuousScheduler, id: u64, tokens: usize, answer: usize) {
++    let (tx, rx) = mpsc::unbounded_channel();
++    std::mem::forget(rx);
++    let start = id as i32 * 1_000_000;
++    s.enqueue(GenerateRequest {
++        lora_adapter: None,
++        id,
++        prompt_tokens: (start..start + tokens as i32).collect(),
++        vision_images: Vec::new(),
++        mrope_positions: None,
++        mrope_position_delta: 0,
++        sampling: SamplingParams {
++            max_tokens: answer,
++            temperature: 0.0,
++            ..SamplingParams::default()
++        },
++        token_mask: None,
++        prefix_leader_id: None,
++        cancel: CancellationToken::new(),
++        tx,
++    });
++}
++
++/// One step; returns whose it was.
++fn step(s: &mut ContinuousScheduler, word: &mut i32) -> Option<u64> {
++    let Some(ScheduledWork::Standard(step)) = s.schedule_next() else {
++        return None;
++    };
++    assert_eq!(step.seqs.len(), 1, "one at a time");
++    let id = step.seqs[0].seq_id;
++    *word = *word * 31 % 997;
++    s.commit_step(&step, &[*word], &NoText);
++    Some(id)
++}
++
++/// Steps until nothing is left; returns whose they were, in order, without repeats in a row.
++fn order(s: &mut ContinuousScheduler, word: &mut i32) -> Vec<u64> {
++    let mut ids: Vec<u64> = std::iter::from_fn(|| step(s, word)).collect();
++    ids.dedup();
++    ids
++}
++
++#[test]
++fn a_short_question_cuts_in_on_a_long_read_which_goes_on_where_it_stopped() {
++    let (mut s, mut word) = (turns(), 99);
++    add(&mut s, 1, 10 * CHUNK, 4);
++    let alone = std::iter::from_fn(|| step(&mut s, &mut word)).count();
++    let (mut s, mut word) = (turns(), 99);
++    add(&mut s, 1, 10 * CHUNK, 4);
++    assert_eq!((step(&mut s, &mut word), step(&mut s, &mut word)), (Some(1), Some(1)));
++    add(&mut s, 2, 100, 5);
++    std::thread::sleep(LOOK_EVERY);
++    let mut ids = Vec::new();
++    while let Some(id) = step(&mut s, &mut word) {
++        ids.push(id);
++    }
++    let of = |id| ids.iter().filter(|&&i| i == id).count();
++    assert_eq!(ids[0], 2);
++    assert_eq!(of(2), 5);
++    assert_eq!(of(1) + 2, alone, "nothing is read twice");
++    ids.dedup();
++    assert_eq!(ids, [2, 1]);
++}
++
++#[test]
++fn a_short_question_cuts_in_on_a_long_answer_only() {
++    let (mut s, mut word) = (turns(), 99);
++    add(&mut s, 1, 100, LONG_ANSWER_TOKENS + 50);
++    step(&mut s, &mut word);
++    add(&mut s, 2, 100, 3);
++    std::thread::sleep(LOOK_EVERY);
++    assert_eq!(step(&mut s, &mut word), Some(1), "a new answer is not cut in on");
++    for _ in 0..LONG_ANSWER_TOKENS {
++        step(&mut s, &mut word);
++    }
++    std::thread::sleep(LOOK_EVERY);
++    assert_eq!(order(&mut s, &mut word), [2, 1]);
++}
++
++#[test]
++fn a_long_read_is_passed_over_only_so_often() {
++    let (mut s, mut word) = (turns(), 99);
++    add(&mut s, 1, 10 * CHUNK, 2);
++    step(&mut s, &mut word);
++    for id in 2..14 {
++        add(&mut s, id, 100, 2);
++    }
++    std::thread::sleep(LOOK_EVERY);
++    let ids = order(&mut s, &mut word);
++    assert_eq!(ids.iter().position(|&id| id == 1), Some(MAX_PASSES), "{ids:?}");
++    assert_eq!(ids.len(), 13);
++}
++
++#[test]
++fn the_least_to_read_goes_first_and_a_long_read_does_not_cut_in() {
++    let (mut s, mut word) = (turns(), 99);
++    add(&mut s, 1, 5 * CHUNK, 2);
++    step(&mut s, &mut word);
++    add(&mut s, 2, 9 * CHUNK, 2);
++    add(&mut s, 3, 6 * CHUNK, 2);
++    std::thread::sleep(LOOK_EVERY);
++    assert_eq!(order(&mut s, &mut word), [1, 3, 2]);
++}
++
++#[test]
++fn a_chat_read_ahead_is_used_and_another_one_makes_room_for_it() {
++    let dir = TestDir::new("ahead");
++    let disk = Arc::new(ChatDisk::open(&dir.0, 100_000, 1000, 5000, "a").unwrap());
++    disk.save_blocks(vec![(0, 1), (1, 2), (2, 3)], [[1; 1000], [2; 1000], [3; 1000]].concat());
++    disk.save_state(3, vec![9; 5000]);
++    let chat = vec![(0, 1), (1, 2), (2, 3)];
++    disk.load_ahead(chat.clone(), Some(3));
++    assert!(disk.load(&chat[1..], Some(3)));
++    assert_eq!(disk.take_block(2).unwrap().bytes(), [2; 1000]);
++    assert!(disk.take_block(1).is_none(), "what is not needed goes");
++    assert!(disk.take_state(3).is_some() && disk.take_block(3).is_some());
++    disk.load_ahead(chat[..1].to_vec(), None);
++    assert!(disk.load(&chat[1..], Some(3)), "another chat is read as always");
++    assert!(disk.take_block(1).is_none());
++}

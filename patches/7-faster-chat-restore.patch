@@ -1,0 +1,297 @@
+diff --git a/crates/onecat-engine/src/engine/chat_disk.rs b/crates/onecat-engine/src/engine/chat_disk.rs
+index b45a569..7ed8211 100644
+--- a/crates/onecat-engine/src/engine/chat_disk.rs
++++ b/crates/onecat-engine/src/engine/chat_disk.rs
+@@ -27,6 +27,10 @@ const WRITE_QUEUE: usize = 8;
+ const READ_THREADS: usize = 16;
+ const READ_BYTES: usize = 1 << 20;
+ const CHECK_THREADS: usize = 4;
++/// Address and length step for reads that go past the system's file cache.
++const DIRECT_ALIGN: usize = 4096;
++/// `O_DIRECT` on x86-64 Linux.
++const O_DIRECT: i32 = 0o40000;
+ /// Saving stops when the drive has less than this left.
+ const KEEP_FREE_BYTES: u64 = 15 << 30;
+ 
+@@ -125,6 +129,13 @@ impl Index {
+         Ok(index)
+     }
+ 
++    /// Forgets what lies past a limit that became smaller.
++    fn keep_below(&mut self, max_blocks: usize, max_states: usize) {
++        self.blocks.retain(|&slot, _| slot < max_blocks);
++        self.states.retain(|&slot, _| slot < max_states);
++        self.tidy();
++    }
++
+     /// One entry per slot in `order`, and only the newest slot of a hash.
+     fn tidy(&mut self) {
+         let mut seen = std::collections::HashSet::new();
+@@ -162,6 +173,16 @@ impl Index {
+     }
+ }
+ 
++/// `about.txt` without how many blocks and states fit, so a new size limit keeps the chats.
++fn without_limits(about: &str) -> Vec<&str> {
++    let limit = |line: &str| line.starts_with("blocks ") || line.starts_with("states ");
++    let size = |line| match str::split_once(line, " x ") {
++        Some((_, size)) if limit(line) => size,
++        _ => line,
++    };
++    about.lines().map(size).collect()
++}
++
+ fn private_file() -> OpenOptions {
+     let mut opts = OpenOptions::new();
+     opts.read(true).write(true).create(true).mode(0o600);
+@@ -180,6 +201,8 @@ struct Shared {
+     state_bytes: usize,
+     max_states: usize,
+     blocks: File,
++    /// The same file, read past the system's file cache. Not every file system can.
++    blocks_direct: Option<File>,
+     states: File,
+     log: Mutex<File>,
+     index: Mutex<Index>,
+@@ -298,13 +321,17 @@ impl ChatDisk {
+         let made_by = format!("{made_by}\nblocks {max_blocks} x {block_bytes}\nstates {max_states} x {state_bytes}\n");
+         let about = dir.join("about.txt");
+         let index_path = dir.join("index.log");
+-        if std::fs::read_to_string(&about).ok().as_deref() != Some(made_by.as_str()) {
++        let before = std::fs::read_to_string(&about).unwrap_or_default();
++        if without_limits(&before) != without_limits(&made_by) {
+             for name in ["index.log", "blocks.bin", "states.bin"] {
+                 let _ = std::fs::remove_file(dir.join(name));
+             }
++        }
++        if before != made_by {
+             private_file().truncate(true).open(&about)?.write_all(made_by.as_bytes())?;
+         }
+-        let index = Index::read(&index_path)?;
++        let mut index = Index::read(&index_path)?;
++        index.keep_below(max_blocks, max_states);
+         let log = index.write_new(&index_path)?;
+         let open = |name| private_file().truncate(false).open(dir.join(name));
+         let shared = Arc::new(Shared {
+@@ -313,6 +340,11 @@ impl ChatDisk {
+             state_bytes,
+             max_states,
+             blocks: open("blocks.bin")?,
++            blocks_direct: File::options()
++                .read(true)
++                .custom_flags(O_DIRECT)
++                .open(dir.join("blocks.bin"))
++                .ok(),
+             states: open("states.bin")?,
+             log: Mutex::new(log),
+             index: Mutex::new(index),
+@@ -427,11 +459,13 @@ impl ChatDisk {
+         let state_at = state_at.flatten();
+ 
+         let bb = sh.block_bytes;
+-        let mut buf = vec![0u8; blocks.len() * bb];
++        let mut buf = vec![0u8; blocks.len() * bb + DIRECT_ALIGN];
++        let skip = buf.as_ptr().align_offset(DIRECT_ALIGN);
++        let len = blocks.len() * bb;
+         let mut state_buf = vec![0u8; state_at.map_or(0, |_| sh.state_bytes)];
+         // Pieces of neighbouring slots, read by many threads at once: one long read is much slower.
+         let mut pieces = Vec::new();
+-        let mut rest = &mut buf[..];
++        let mut rest = &mut buf[skip..skip + len];
+         let next_to = |a: &(usize, u64), b: &(usize, u64)| a.0 + 1 == b.0;
+         for run in blocks.chunk_by(next_to) {
+             for run in run.chunks((READ_BYTES / bb).max(1)) {
+@@ -450,7 +484,12 @@ impl ChatDisk {
+                 let Some((file, at, to)) = pieces.lock().pop() else {
+                     return true;
+                 };
+-                if file.read_exact_at(to, at as u64).is_err() {
++                // A chat can be several GB: the file cache would throw other files out for it, and
++                // clearing room there costs more time than the drive needs.
++                let direct = sh.blocks_direct.as_ref();
++                let direct = direct.filter(|_| std::ptr::eq(file, &sh.blocks));
++                let direct = direct.is_some_and(|f| f.read_exact_at(to, at as u64).is_ok());
++                if !direct && file.read_exact_at(to, at as u64).is_err() {
+                     return false;
+                 }
+             }
+@@ -470,7 +509,7 @@ impl ChatDisk {
+                 let Some((&(_, hash), &sum)) = blocks.get(i).zip(sums.get(i)) else {
+                     return true;
+                 };
+-                if checksum(hash, &buf[i * bb..(i + 1) * bb]) != sum {
++                if checksum(hash, &buf[skip + i * bb..skip + (i + 1) * bb]) != sum {
+                     return false;
+                 }
+             }
+@@ -484,13 +523,13 @@ impl ChatDisk {
+         }
+         info!(
+             blocks = blocks.len(),
+-            mb = (buf.len() + state_buf.len()) >> 20,
++            mb = (len + state_buf.len()) >> 20,
+             ms = start.elapsed().as_millis() as u64,
+             "read a saved chat from the drive"
+         );
+         let buf = Arc::new(buf);
+         self.loaded_blocks.lock().extend(blocks.iter().enumerate().map(|(i, &(_, hash))| {
+-            let piece = Loaded { buf: Arc::clone(&buf), start: i * bb, len: bb };
++            let piece = Loaded { buf: Arc::clone(&buf), start: skip + i * bb, len: bb };
+             (hash, piece)
+         }));
+         if let Some(hash) = state {
+diff --git a/crates/onecat-engine/src/engine/chat_disk_tests.rs b/crates/onecat-engine/src/engine/chat_disk_tests.rs
+index 5c82f09..256e7e0 100644
+--- a/crates/onecat-engine/src/engine/chat_disk_tests.rs
++++ b/crates/onecat-engine/src/engine/chat_disk_tests.rs
+@@ -120,3 +120,16 @@ fn only_the_owner_can_read_saved_chats() {
+         assert_eq!(mode(file.unwrap().path()), 0o600);
+     }
+ }
++
++#[test]
++fn a_new_size_limit_keeps_the_chats_that_still_fit() {
++    let dir = TestDir::new("limit");
++    save(&open(&dir, "a"));
++    let with = |bytes| ChatDisk::open(&dir.0, bytes, BLOCK, STATE, "a").unwrap();
++    let larger = with(200_000);
++    assert!(larger.load(&CHAT, Some(3)));
++    assert_eq!(larger.take_block(1).unwrap().bytes(), [1; BLOCK]);
++    drop(larger);
++    assert_eq!(with(40_000).saved().len(), 3);
++    assert_eq!(open(&dir, "b").saved().len(), 0);
++}
+diff --git a/crates/onecat-engine/src/engine/rank_chat_disk.rs b/crates/onecat-engine/src/engine/rank_chat_disk.rs
+index 9c57cf0..199279a 100644
+--- a/crates/onecat-engine/src/engine/rank_chat_disk.rs
++++ b/crates/onecat-engine/src/engine/rank_chat_disk.rs
+@@ -195,6 +195,7 @@ impl RankChatDisk {
+         compute: OnecatStream,
+     ) -> Result<()> {
+         self.wait_for(compute)?;
++        let start = std::time::Instant::now();
+         let blocks = ops
+             .iter()
+             .map(|op| self.disk.take_block(op.block_hash))
+@@ -220,6 +221,8 @@ impl RankChatDisk {
+         }
+         // `blocks` must live until the copies are done.
+         self.stream.sync()?;
++        let ms = start.elapsed().as_millis() as u64;
++        tracing::info!(blocks = blocks.len(), ms, "copied a saved chat to where the card uses it");
+         Ok(())
+     }
+ }
+diff --git a/crates/onecat-models/src/qwen4_moe/hicache.rs b/crates/onecat-models/src/qwen4_moe/hicache.rs
+index b864f90..8a64a3b 100644
+--- a/crates/onecat-models/src/qwen4_moe/hicache.rs
++++ b/crates/onecat-models/src/qwen4_moe/hicache.rs
+@@ -390,7 +390,19 @@ impl Qwen4MoeRank {
+                 .kv_arena
+                 .prefetch_blocks_batch_from_host_async(ops, dma_stream, done_event)?;
+         }
+-        if layout.qsa_idx_bytes > 0 {
++        if layout.qsa_idx_bytes > 0 && ops.len() >= super::qsa_index_restore::MIN_BLOCKS {
++            for &(_, block_id) in ops {
++                self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
++            }
++            super::qsa_index_restore::copy_rows(
++                ops,
++                &sh.k_idx_caches[..layout.qsa_idx_num_layers],
++                layout.qsa_idx_offset,
++                layout.qsa_idx_block_bytes,
++                dma_stream,
++            )?;
++            total_bytes += ops.len() * layout.qsa_idx_bytes;
++        } else if layout.qsa_idx_bytes > 0 {
+             for &(src_host_buf, block_id) in ops {
+                 self.validate_kv_block_qsa("prefetch_kv_blocks_batch", block_id, &layout)?;
+                 let idx_dev_off = block_id * layout.qsa_idx_block_bytes;
+diff --git a/crates/onecat-models/src/qwen4_moe/mod.rs b/crates/onecat-models/src/qwen4_moe/mod.rs
+index ff0f86b..42df175 100644
+--- a/crates/onecat-models/src/qwen4_moe/mod.rs
++++ b/crates/onecat-models/src/qwen4_moe/mod.rs
+@@ -36,6 +36,7 @@ mod ple_lock;
+ mod ple_prefetch;
+ mod prefill_lane;
+ mod qsa;
++mod qsa_index_restore;
+ mod qsa_prefill;
+ mod qsa_select;
+ mod runner;
+diff --git a/crates/onecat-models/src/qwen4_moe/qsa_index_restore.rs b/crates/onecat-models/src/qwen4_moe/qsa_index_restore.rs
+new file mode 100644
+index 0000000..294e78b
+--- /dev/null
++++ b/crates/onecat-models/src/qwen4_moe/qsa_index_restore.rs
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: LicenseRef-MITNC-1.0
++// Copyright (c) 2025-2026 1CatAI and contributors
++//! Local change (not upstream): QSA index rows of many restored blocks in few copies. A 900K-token
++//! chat has almost 60,000 blocks in 10 layers, and one copy call per row took longer than the bytes.
++
++use anyhow::Result;
++use onecat_ops::mem as ops_mem;
++use onecat_ops::{DeviceBuffer, DeviceMutPtr, HostPtr, OnecatStream};
++
++/// Fewer blocks than this are copied row by row, without waiting for the stream.
++pub(super) const MIN_BLOCKS: usize = 256;
++
++/// Order in which blocks lie next to each other on the GPU, and the neighbours in it as
++/// `(first block, start in the order, count)`.
++fn neighbours(blocks: &[usize]) -> (Vec<usize>, Vec<(usize, usize, usize)>) {
++    let mut order: Vec<usize> = (0..blocks.len()).collect();
++    order.sort_by_key(|&i| blocks[i]);
++    let mut at = 0;
++    let runs = order
++        .chunk_by(|&a, &b| blocks[a] + 1 == blocks[b])
++        .map(|run| {
++            at += run.len();
++            (blocks[run[0]], at - run.len(), run.len())
++        })
++        .collect();
++    (order, runs)
++}
++
++/// Copies one row of `row_bytes` per block and layer. The rows of a block follow each other from
++/// `offset` in its host buffer. Returns when the copies are done.
++pub(super) fn copy_rows(
++    ops: &[(HostPtr, usize)],
++    layers: &[DeviceBuffer],
++    offset: usize,
++    row_bytes: usize,
++    stream: OnecatStream,
++) -> Result<()> {
++    let blocks: Vec<usize> = ops.iter().map(|op| op.1).collect();
++    let (order, runs) = neighbours(&blocks);
++    let mut rows = vec![0u8; ops.len() * row_bytes];
++    for (li, layer) in layers.iter().enumerate() {
++        for (row, &i) in rows.chunks_exact_mut(row_bytes).zip(&order) {
++            let src = ops[i].0.byte_add(offset + li * row_bytes);
++            onecat_ops::HostMutPtr::from_mut_slice(row).copy_nonoverlapping::<u8>(src, row_bytes);
++        }
++        for &(block, start, count) in &runs {
++            ops_mem::memcpy_h2d_host_async(
++                DeviceMutPtr::from_buf_offset(layer, block * row_bytes),
++                HostPtr::from_slice(&rows[start * row_bytes..(start + count) * row_bytes]),
++                count * row_bytes,
++                stream,
++            )?;
++        }
++        ops_mem::stream_sync(stream)?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn neighbouring_blocks_become_one_copy_whatever_their_order() {
++        let (order, runs) = neighbours(&[7, 3, 4, 9, 5, 8]);
++        assert_eq!(order, [1, 2, 4, 0, 5, 3]);
++        assert_eq!(runs, [(3, 0, 3), (7, 3, 3)]);
++        assert_eq!(neighbours(&[]).1, []);
++    }
++}

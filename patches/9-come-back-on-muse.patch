@@ -1,0 +1,320 @@
+diff --git a/crates/onecat-engine/src/engine/chat_disk.rs b/crates/onecat-engine/src/engine/chat_disk.rs
+index 7ed8211..2fbd0f5 100644
+--- a/crates/onecat-engine/src/engine/chat_disk.rs
++++ b/crates/onecat-engine/src/engine/chat_disk.rs
+@@ -333,19 +333,26 @@ impl ChatDisk {
+         let mut index = Index::read(&index_path)?;
+         index.keep_below(max_blocks, max_states);
+         let log = index.write_new(&index_path)?;
+-        let open = |name| private_file().truncate(false).open(dir.join(name));
++        // A limit that became smaller gives its room on the drive back.
++        let open = |name, max_len: usize| -> std::io::Result<File> {
++            let file = private_file().truncate(false).open(dir.join(name))?;
++            if file.metadata()?.len() > max_len as u64 {
++                file.set_len(max_len as u64)?;
++            }
++            Ok(file)
++        };
+         let shared = Arc::new(Shared {
+             dir: dir.to_owned(),
+             block_bytes,
+             state_bytes,
+             max_states,
+-            blocks: open("blocks.bin")?,
++            blocks: open("blocks.bin", max_blocks * block_bytes)?,
+             blocks_direct: File::options()
+                 .read(true)
+                 .custom_flags(O_DIRECT)
+                 .open(dir.join("blocks.bin"))
+                 .ok(),
+-            states: open("states.bin")?,
++            states: open("states.bin", max_states * state_bytes)?,
+             log: Mutex::new(log),
+             index: Mutex::new(index),
+             waiting: Mutex::new(0),
+diff --git a/crates/onecat-engine/src/engine/chat_disk_tests.rs b/crates/onecat-engine/src/engine/chat_disk_tests.rs
+index 256e7e0..264a2db 100644
+--- a/crates/onecat-engine/src/engine/chat_disk_tests.rs
++++ b/crates/onecat-engine/src/engine/chat_disk_tests.rs
+@@ -133,3 +133,17 @@ fn a_new_size_limit_keeps_the_chats_that_still_fit() {
+     assert_eq!(with(40_000).saved().len(), 3);
+     assert_eq!(open(&dir, "b").saved().len(), 0);
+ }
++
++#[test]
++fn a_smaller_limit_gives_its_room_back() {
++    let dir = TestDir::new("smaller");
++    save(&open(&dir, "a"));
++    let len = |name| std::fs::metadata(dir.0.join(name)).unwrap().len();
++    for name in ["blocks.bin", "states.bin"] {
++        let file = std::fs::File::options().write(true).open(dir.0.join(name)).unwrap();
++        file.set_len(500_000).unwrap();
++    }
++    let disk = ChatDisk::open(&dir.0, 40_000, BLOCK, STATE, "a").unwrap();
++    assert!(len("blocks.bin") + len("states.bin") <= 40_000);
++    assert!(disk.load(&CHAT, Some(3)));
++}
+diff --git a/crates/onecat-engine/src/scheduler/prefix.rs b/crates/onecat-engine/src/scheduler/prefix.rs
+index 368d48f..6e3b8c4 100644
+--- a/crates/onecat-engine/src/scheduler/prefix.rs
++++ b/crates/onecat-engine/src/scheduler/prefix.rs
+@@ -373,7 +373,8 @@ impl ContinuousScheduler {
+ 
+     /// The longest prefix that reaches into HiCache and has its state on the host as well:
+     /// `(blocks, hash)`. The state left the GPU either with its KV block (attached to the HiCache
+-    /// entry) or before it (`L2StateCache`).
++    /// entry) or before it (`L2StateCache`). The blocks of a saved chat can all still be on the
++    /// card when its state is only on the drive.
+     fn host_state_boundary(&self, m: &PrefixL2Match) -> Option<(usize, u64)> {
+         let l2 = self.kv_pool.hicache()?;
+         let states = self.l2_state_cache.as_ref();
+@@ -381,6 +382,14 @@ impl ContinuousScheduler {
+             .rev()
+             .map(|blocks| (blocks, m.hashes[blocks - 1]))
+             .find(|&(_, h)| l2.has_gdn_snapshot(h) || states.is_some_and(|st| st.contains(h)))
++            .or_else(|| {
++                self.saved_chats.as_ref()?;
++                let on_card = &m.hashes[..m.l1_blocks];
++                (self.peek_matched_prefix_blocks(on_card) + 1..=m.l1_blocks)
++                    .rev()
++                    .map(|blocks| (blocks, on_card[blocks - 1]))
++                    .find(|&(_, h)| l2.has_gdn_snapshot(h))
++            })
+     }
+ 
+     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
+@@ -396,7 +405,7 @@ impl ContinuousScheduler {
+                 let l1_reuse = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
+                 let l2_reuse = self
+                     .host_state_boundary(&m)
+-                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks);
++                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks.min(blocks - 1));
+                 return (l1_reuse, l2_reuse, m.total_blocks());
+             }
+             return (m.l1_blocks, m.l2_blocks, m.total_blocks());
+@@ -600,13 +609,17 @@ impl ContinuousScheduler {
+         if self.kv_pool.has_hicache() {
+             let m =
+                 self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
+-            let l1_matched = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
++            let state_end = self.hybrid_cache.as_ref().and_then(|_| self.host_state_boundary(&m));
++            let state_end = state_end.map_or(0, |(blocks, _)| blocks);
++            let mut l1_matched = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
++            if state_end <= m.l1_blocks {
++                l1_matched = l1_matched.max(state_end);
++            }
+             let newly_pinned = self
+                 .kv_pool
+                 .count_unpinned_prefix_blocks(&m.hashes[..l1_matched]);
+             let l2_matched = if self.hybrid_cache.is_some() {
+-                self.host_state_boundary(&m)
+-                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks)
++                state_end.saturating_sub(m.l1_blocks)
+             } else {
+                 m.l2_blocks
+             };
+@@ -747,8 +760,10 @@ impl ContinuousScheduler {
+             self.plan_chat_saves(SaveChats::BeforeAnotherChat(prompt_tokens.len()));
+ 
+             let mut l2_gdn_hit = self.host_state_boundary(&l2_peek);
++            // The state comes with the block at its end, also when that one is on the card.
++            let first_loaded = |blocks: usize| l2_peek.l1_blocks.min(blocks - 1);
+             if let Some((blocks, _)) = l2_gdn_hit
+-                && !self.load_saved_chat(&l2_peek.hashes[l2_peek.l1_blocks..blocks])
++                && !self.load_saved_chat(&l2_peek.hashes[first_loaded(blocks)..blocks])
+             {
+                 l2_gdn_hit = None;
+             }
+@@ -856,7 +871,8 @@ impl ContinuousScheduler {
+                 if let Some(ref mut st) = self.l2_state_cache {
+                     st.set_protected_hash(None);
+                 }
+-                self.unload_saved_chat(&l2_peek.hashes[l2_peek.l1_blocks..l2_total_blocks]);
++                let first = first_loaded(l2_total_blocks);
++                self.unload_saved_chat(&l2_peek.hashes[first..l2_total_blocks]);
+             }
+ 
+             let fresh_l1;
+diff --git a/crates/onecat-engine/src/scheduler/saved_chats.rs b/crates/onecat-engine/src/scheduler/saved_chats.rs
+index 5a35bc6..14f157d 100644
+--- a/crates/onecat-engine/src/scheduler/saved_chats.rs
++++ b/crates/onecat-engine/src/scheduler/saved_chats.rs
+@@ -18,6 +18,8 @@ const QUIET: Duration = Duration::from_secs(60);
+ const MIN_TOKENS: usize = 8192;
+ /// The same for a chat that is about to be pushed out of memory, so its next turn is near.
+ const MIN_BUSY_TOKENS: usize = 2048;
++/// How far before the end of a prompt its last state can be, in blocks.
++const PROMPT_END_BLOCKS: usize = 4;
+ 
+ /// Which finished chats go to the drive now.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -127,7 +129,10 @@ impl ContinuousScheduler {
+         let (finished, blocks_used) = (saved.finished, saved.blocks_used);
+         let block_size = self.kv_pool.block_size();
+         let total_blocks = self.kv_pool.total_blocks();
+-        let states = self.l2_state_cache.as_ref().map_or(0, |st| st.capacity());
++        // Without states in RAM the few on the card are all there are, and the one at the end of a
++        // prompt leaves first: save twice as early.
++        let on_card = self.hybrid_cache.as_ref().map_or(0, |hc| hc.gdn_slot_capacity());
++        let states = self.l2_state_cache.as_ref().map_or(on_card / 2, |st| st.capacity());
+         // Every answer leaves about two states, and memory is not emptied strictly in order: a third
+         // of the blocks and half of the states since then are the time to save.
+         let leaves_soon = |chat: &QuietChat, next: usize| {
+@@ -149,7 +154,10 @@ impl ContinuousScheduler {
+             if !due && !next_is_another {
+                 continue;
+             }
+-            let mut ends = (1..=chat.hashes.len()).rev();
++            // The state at the end of the prompt first: the next turn often leaves the thinking out
++            // of the answer, and then no state behind the prompt fits.
++            let prompt_end = (1..=chat.prompt_blocks).rev().take(PROMPT_END_BLOCKS);
++            let mut ends = prompt_end.chain((1..=chat.hashes.len()).rev());
+             let end = ends.find_map(|n| Some((n, self.state_to_save(chat.hashes[n - 1])?)));
+             match end {
+                 // Its newest state is still being copied: next time.
+diff --git a/crates/onecat-engine/src/scheduler/saved_chats_tests.rs b/crates/onecat-engine/src/scheduler/saved_chats_tests.rs
+index 6c12f8e..c2dcad4 100644
+--- a/crates/onecat-engine/src/scheduler/saved_chats_tests.rs
++++ b/crates/onecat-engine/src/scheduler/saved_chats_tests.rs
+@@ -81,6 +81,16 @@ fn write(disk: &ChatDisk, ops: &[HiCacheEvictOp]) {
+ 
+ /// Answers one prompt; returns `(tokens that were not read again, blocks from the drive)`.
+ fn ask(sched: &mut ContinuousScheduler, disk: &ChatDisk, prompt: &[i32]) -> (u64, usize) {
++    ask_for(sched, disk, prompt, 1)
++}
++
++/// The same with an answer of `max_tokens`.
++fn ask_for(
++    sched: &mut ContinuousScheduler,
++    disk: &ChatDisk,
++    prompt: &[i32],
++    max_tokens: usize,
++) -> (u64, usize) {
+     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+     let before = sched.prefix_cache_hit_tokens();
+     sched.enqueue(GenerateRequest {
+@@ -91,7 +101,7 @@ fn ask(sched: &mut ContinuousScheduler, disk: &ChatDisk, prompt: &[i32]) -> (u64
+         mrope_positions: None,
+         mrope_position_delta: 0,
+         sampling: SamplingParams {
+-            max_tokens: 1,
++            max_tokens,
+             temperature: 0.0,
+             ..SamplingParams::default()
+         },
+@@ -100,12 +110,14 @@ fn ask(sched: &mut ContinuousScheduler, disk: &ChatDisk, prompt: &[i32]) -> (u64
+         cancel: CancellationToken::new(),
+         tx,
+     });
+-    let mut fetched = 0;
++    let (mut fetched, mut word) = (0, 99);
+     while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+         write(disk, &step.hicache_evict_ops);
+         sched.take_state_l2_ops();
+         fetched += work(disk, &step);
+-        sched.commit_step(&step, &vec![99; step.seqs.len()], &TestTok);
++        // An answer that repeats itself would be stopped.
++        word = word * 31 % 997;
++        sched.commit_step(&step, &vec![word; step.seqs.len()], &TestTok);
+     }
+     (sched.prefix_cache_hit_tokens() - before, fetched)
+ }
+@@ -223,3 +235,77 @@ fn a_damaged_chat_is_read_again_and_saved_again() {
+     assert_eq!(ask(&mut sched, &disk, &prompt(10)), (0, 0));
+     assert_eq!(save_all(&disk, &mut sched), 11);
+ }
++
++/// A sliding-window model: its states are on the card only, one at the end of the prompt and one
++/// at the end of the answer.
++fn window_scheduler(disk: &Arc<ChatDisk>) -> ContinuousScheduler {
++    let kv = PagedKvPool::new(200, BLOCK_TOKENS, true);
++    ContinuousScheduler::new(kv, 8, 4, 16384, 65536, true, 0, 0, vec![999])
++        .with_hybrid_prefix_cache(9, 8)
++        .with_tail_snapshots(true)
++        .with_saved_chats(Some(Arc::clone(disk)))
++}
++
++#[test]
++fn a_chat_comes_back_when_the_next_turn_leaves_the_thinking_out() {
++    let dir = TestDir::new("sched-window");
++    {
++        let disk = disk(&dir);
++        let mut sched = window_scheduler(&disk);
++        ask_for(&mut sched, &disk, &prompt(10), 2 * BLOCK_TOKENS + 9);
++        let other: Vec<i32> = (50_000..53_000).collect();
++        ask(&mut sched, &disk, &other);
++        save_all(&disk, &mut sched);
++    }
++    let disk = disk(&dir);
++    let mut sched = window_scheduler(&disk);
++    let kept = (10 * BLOCK_TOKENS) as u64;
++    assert_eq!(ask(&mut sched, &disk, &prompt(12)), (kept, 10));
++}
++
++#[test]
++fn states_on_the_card_only_do_not_mean_a_save_after_every_turn() {
++    let dir = TestDir::new("sched-window-pair");
++    let disk = disk(&dir);
++    let mut sched = window_scheduler(&disk);
++    for turn in 0..4i32 {
++        for agent in 0..2 {
++            let own = |t: i32| t + agent * 100_000;
++            let tokens: Vec<i32> = prompt(3 + turn as usize).into_iter().map(own).collect();
++            ask(&mut sched, &disk, &tokens);
++        }
++    }
++    assert!(disk.saved().is_empty(), "both chats stay in memory");
++}
++
++#[test]
++fn window_agents_that_leave_their_thinking_out_read_nothing_twice() {
++    let dir = TestDir::new("sched-window-agents");
++    let disk = disk(&dir);
++    let mut sched = window_scheduler(&disk);
++    for turn in 1..=6 {
++        for agent in 0..10 {
++            let own = |t: i32| if t < 500 { t } else { t + agent * 100_000 };
++            let tokens: Vec<i32> = prompt(turn + 2).into_iter().map(own).collect();
++            let (kept, _) = ask_for(&mut sched, &disk, &tokens, BLOCK_TOKENS + 9);
++            let before = if turn == 1 { 0 } else { turn + 1 };
++            assert_eq!(kept, (before * BLOCK_TOKENS) as u64, "agent {agent}, turn {turn}");
++        }
++    }
++}
++
++#[test]
++fn a_state_pushed_off_the_card_comes_back_for_blocks_that_are_still_there() {
++    let dir = TestDir::new("sched-window-state");
++    let disk = disk(&dir);
++    let mut sched = window_scheduler(&disk);
++    ask_for(&mut sched, &disk, &prompt(10), 2 * BLOCK_TOKENS + 9);
++    save_all(&disk, &mut sched);
++    for other in 1..=12 {
++        let short: Vec<i32> = (0..3 * BLOCK_TOKENS as i32 + 5).map(|t| t + other * 100_000).collect();
++        ask_for(&mut sched, &disk, &short, BLOCK_TOKENS + 9);
++    }
++    // One block is read from the drive, with the state behind it.
++    let kept = (10 * BLOCK_TOKENS) as u64;
++    assert_eq!(ask(&mut sched, &disk, &prompt(12)), (kept, 1));
++}
+diff --git a/crates/onecat-kv/src/hicache_pool.rs b/crates/onecat-kv/src/hicache_pool.rs
+index 25f8d98..e32c697 100644
+--- a/crates/onecat-kv/src/hicache_pool.rs
++++ b/crates/onecat-kv/src/hicache_pool.rs
+@@ -428,6 +428,16 @@ impl PagedKvPool {
+                     last_block_hash = h;
+                 }
+ 
++                // The blocks are all here and only the state is not: it comes with the last block,
++                // which is written over itself.
++                if l1_matched == max_match
++                    && let (Some(h), Some(&block)) = (m.last_hash, block_table.last())
++                    && let Some(slot) = gdn_dst_slot_for_hash(h)
++                    && let Some(ref mut l2) = self.hicache
++                {
++                    prefetch_ops.extend(l2.plan_prefetch(h, block as usize, Some(slot)));
++                }
++
+                 // 2. Restore contiguous L2 warm tail blocks into freshly allocated L1 blocks.
+                 let mut restored_keys = Vec::new();
+                 let mut restored_blocks = Vec::new();

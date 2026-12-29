@@ -1,0 +1,273 @@
+diff --git a/crates/onecat-engine/src/request.rs b/crates/onecat-engine/src/request.rs
+--- a/crates/onecat-engine/src/request.rs
++++ b/crates/onecat-engine/src/request.rs
+@@ -16,6 +16,12 @@
+ pub trait TokenMaskProvider: Send + Sync {
+     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>>;
+ 
++    /// `true` when the scheduler's verbatim loop guard may still stop a request that has this mask
++    /// (a thinking budget without a grammar). Grammars keep it off.
++    fn allows_verbatim_loop_guard(&self) -> bool {
++        false
++    }
++
+     /// Compact `u32` bitmask (`bit (v & 31)` of `bits[v >> 5]`: `1` = allowed, `0` = disallowed)
+     /// consumed directly on GPU by `onecat_apply_penalties_and_mask_fp16`. Structured-output
+     /// backends (e.g. `llguidance`) may override this directly to avoid byte-mask expansion.
+diff --git a/crates/onecat-engine/src/scheduler/commit.rs b/crates/onecat-engine/src/scheduler/commit.rs
+--- a/crates/onecat-engine/src/scheduler/commit.rs
++++ b/crates/onecat-engine/src/scheduler/commit.rs
+@@ -474,7 +474,11 @@
+         {
+             Some(FinishReason::Length)
+         } else if !seq.req.sampling.ignore_eos
+-            && seq.req.token_mask.is_none()
++            && seq
++                .req
++                .token_mask
++                .as_ref()
++                .is_none_or(|m| m.allows_verbatim_loop_guard())
+             && let Some((period, repeats)) =
+                 super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
+         {
+diff --git a/crates/onecat-serve/src/thinking_budget.rs b/crates/onecat-serve/src/thinking_budget.rs
+--- a/crates/onecat-serve/src/thinking_budget.rs
++++ b/crates/onecat-serve/src/thinking_budget.rs
+@@ -3,8 +3,9 @@
+ // 1CatRT V2 — Commit-driven `ThinkingBudgetMask` with native MTP/DFlash2 speculative verify
+ // and 0%-overhead unconstrained fast-path bypass.
+ 
+-use std::sync::Arc;
++use std::collections::{HashMap, VecDeque};
+ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use onecat_engine::request::TokenMaskProvider;
+ 
+@@ -12,6 +13,61 @@
+ const THINK_PHASE_IN_THINKING: u8 = 1;
+ const THINK_PHASE_CLOSED: u8 = 2;
+ 
++const WATCH_WINDOW: usize = 384;
++const WATCH_BACK: usize = 2048;
++const WATCH_SEEN: u32 = 3;
++const WATCH_WORN: usize = 269; // 70% of WATCH_WINDOW
++
++/// Works inside a thinking budget; a request without one is left alone. `ONECAT_THINK_LOOP_GUARD=0` turns it off.
++fn think_loop_guard_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| !std::env::var("ONECAT_THINK_LOOP_GUARD").is_ok_and(|v| v == "0"))
++}
++
++/// Notices near-verbatim loops inside a thinking block, at O(1) per token.
++///
++/// A token is worn when the 4-gram ending at it already occurred `WATCH_SEEN` times in the last
++/// `WATCH_BACK` tokens. The block loops when 70% of the last `WATCH_WINDOW` tokens are worn.
++/// Repeating a draft once or twice is therefore never a loop.
++#[derive(Default)]
++struct LoopWatch {
++    last: VecDeque<i32>,
++    grams: VecDeque<[i32; 4]>,
++    seen: HashMap<[i32; 4], u32>,
++    worn: VecDeque<bool>,
++    worn_count: usize,
++}
++
++impl LoopWatch {
++    fn push(&mut self, token: i32) -> bool {
++        self.last.push_back(token);
++        if self.last.len() < 4 {
++            return false;
++        }
++        let gram = [self.last[0], self.last[1], self.last[2], self.last[3]];
++        self.last.pop_front();
++        let count = self.seen.entry(gram).or_insert(0);
++        let is_worn = *count >= WATCH_SEEN;
++        *count += 1;
++        self.grams.push_back(gram);
++        if self.grams.len() > WATCH_BACK
++            && let Some(old) = self.grams.pop_front()
++            && let Some(c) = self.seen.get_mut(&old)
++        {
++            *c -= 1;
++            if *c == 0 {
++                self.seen.remove(&old);
++            }
++        }
++        self.worn.push_back(is_worn);
++        self.worn_count += usize::from(is_worn);
++        if self.worn.len() > WATCH_WINDOW && self.worn.pop_front() == Some(true) {
++            self.worn_count -= 1;
++        }
++        self.worn.len() == WATCH_WINDOW && self.worn_count >= WATCH_WORN
++    }
++}
++
+ pub(crate) fn single_token_bitmask(token_id: i32, vocab_size: usize) -> Vec<u32> {
+     let mut bits = vec![0u32; vocab_size.div_ceil(32)];
+     if token_id >= 0 && (token_id as usize) < vocab_size {
+@@ -28,7 +84,8 @@
+ /// active throughout thinking and answering, and [`TokenMaskProvider::is_unconstrained_for_next`]
+ /// keeps every non-boundary step on the 0%-overhead unconstrained fast path.
+ pub struct ThinkingBudgetMask {
+-    budget_tokens: usize,
++    budget_tokens: AtomicUsize,
++    watch: Option<Mutex<LoopWatch>>,
+     close_token_id: i32,
+     close_tag: &'static str,
+     open_token_id: Option<i32>,
+@@ -53,7 +110,8 @@
+             THINK_PHASE_PENDING_OPEN
+         };
+         Self {
+-            budget_tokens: budget_tokens.max(1),
++            budget_tokens: AtomicUsize::new(budget_tokens.max(1)),
++            watch: think_loop_guard_enabled().then(Mutex::default),
+             close_token_id,
+             close_tag,
+             open_token_id: None,
+@@ -65,6 +123,22 @@
+         }
+     }
+ 
++    fn budget(&self) -> usize {
++        self.budget_tokens.load(Ordering::Acquire)
++    }
++
++    /// Counts one thinking token; a loop lowers the budget to "now", so the next position closes the block.
++    fn count_thinking_token(&self, token_id: i32) {
++        let steps = self.thinking_steps.fetch_add(1, Ordering::AcqRel) + 1;
++        if let Some(watch) = &self.watch
++            && steps < self.budget()
++            && watch.lock().is_ok_and(|mut w| w.push(token_id))
++        {
++            self.budget_tokens.store(steps, Ordering::Release);
++            tracing::warn!(thinking_tokens = steps, "thinking loop detected; closing the thinking block");
++        }
++    }
++
+     pub fn with_open_think_token(mut self, open_token_id: Option<i32>) -> Self {
+         self.open_token_id = open_token_id;
+         self
+@@ -137,7 +211,7 @@
+                 }
+                 return masks;
+             }
+-            if base_step + j >= self.budget_tokens {
++            if base_step + j >= self.budget() {
+                 masks.push(Some(single_token_bitmask(self.close_token_id, vocab_size)));
+             } else {
+                 masks.push(None);
+@@ -165,7 +239,7 @@
+                 if token_id == self.close_token_id {
+                     self.phase.store(THINK_PHASE_CLOSED, Ordering::Release);
+                 } else {
+-                    self.thinking_steps.fetch_add(1, Ordering::AcqRel);
++                    self.count_thinking_token(token_id);
+                 }
+             }
+             _ => {
+@@ -193,13 +267,13 @@
+                     return false;
+                 }
+                 let step = self.thinking_steps.load(Ordering::Acquire);
+-                step.saturating_add(num_positions) <= self.budget_tokens
++                step.saturating_add(num_positions) <= self.budget()
+             }
+             _ => {
+                 if self.inner.is_some() || self.open_token_id.is_none() {
+                     return false;
+                 }
+-                num_positions <= self.budget_tokens
++                num_positions <= self.budget()
+             }
+         }
+     }
+@@ -207,7 +281,7 @@
+     fn allowed_token_mask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u8>> {
+         if self.effective_phase(prefix) == THINK_PHASE_IN_THINKING {
+             let step = self.thinking_steps.load(Ordering::Acquire);
+-            if step >= self.budget_tokens {
++            if step >= self.budget() {
+                 let mut mask = vec![0u8; vocab_size];
+                 if self.close_token_id >= 0 && (self.close_token_id as usize) < vocab_size {
+                     mask[self.close_token_id as usize] = 1;
+@@ -233,7 +307,7 @@
+     fn allowed_token_bitmask(&self, prefix: &str, vocab_size: usize) -> Option<Vec<u32>> {
+         if self.effective_phase(prefix) == THINK_PHASE_IN_THINKING {
+             let step = self.thinking_steps.load(Ordering::Acquire);
+-            if step >= self.budget_tokens {
++            if step >= self.budget() {
+                 return Some(single_token_bitmask(self.close_token_id, vocab_size));
+             }
+             return None;
+@@ -255,7 +329,7 @@
+ 
+     fn forced_tokens(&self, prefix: &str, vocab_size: usize) -> Vec<i32> {
+         if self.effective_phase(prefix) == THINK_PHASE_IN_THINKING {
+-            if self.thinking_steps.load(Ordering::Acquire) >= self.budget_tokens {
++            if self.thinking_steps.load(Ordering::Acquire) >= self.budget() {
+                 return vec![self.close_token_id];
+             }
+             return Vec::new();
+@@ -328,6 +402,10 @@
+             .and_then(|m| m.spec_verify_bitmasks(prefix, draft_tokens, vocab_size))
+     }
+ 
++    fn allows_verbatim_loop_guard(&self) -> bool {
++        self.inner.is_none()
++    }
++
+     fn supports_spec_verify(&self, prefix: &str) -> bool {
+         self.inner
+             .as_ref()
+@@ -485,3 +563,49 @@
+         base_mask
+     }
+ }
++
++#[cfg(test)]
++mod loop_watch_tests {
++    use super::*;
++
++    fn feed(mask: &ThinkingBudgetMask, tokens: impl IntoIterator<Item = i32>) -> Option<usize> {
++        for (i, tok) in tokens.into_iter().enumerate() {
++            mask.on_token_committed(tok);
++            if !mask.is_unconstrained_for_next("", 1) {
++                return Some(i + 1);
++            }
++        }
++        None
++    }
++
++    fn mask() -> ThinkingBudgetMask {
++        ThinkingBudgetMask::new(16_000, 9, "</think>", true, None)
++    }
++
++    #[test]
++    fn closes_a_loop_of_shuffled_short_lines_then_leaves_the_answer_alone() {
++        let lines = [[11, 12, 13, 14, 10], [21, 22, 23, 24, 10], [31, 32, 33, 34, 10]];
++        let looped = (0..4000usize).flat_map(|i| lines[(i * i + i / 3) % 3]);
++        let m = mask();
++        let at = feed(&m, (1000..6000).chain(looped)).expect("loop must close the block");
++        assert!(at > 5300 && at < 5800, "{at}");
++        assert_eq!(m.forced_tokens("", 64), vec![9]);
++        m.on_token_committed(9);
++        assert_eq!(feed(&m, std::iter::repeat_n(42, 5000)), None);
++    }
++
++    #[test]
++    fn ignores_new_text_a_draft_written_three_times_and_numbered_rows() {
++        assert_eq!(feed(&mask(), 1000..16000), None);
++        assert_eq!(feed(&mask(), (0..3).flat_map(|_| 1000..1600)), None);
++        let rows = (0..600).flat_map(|i| [5, 6, 2000 + i, 7, 3000 + i, 8]);
++        assert_eq!(feed(&mask(), rows), None);
++    }
++
++    #[test]
++    fn the_level_limit_still_closes_healthy_thinking() {
++        assert_eq!(feed(&mask(), 1000..40000), Some(16_000));
++        let m = ThinkingBudgetMask::new(50, 9, "</think>", true, None);
++        assert_eq!(feed(&m, 1000..2000), Some(50));
++    }
++}

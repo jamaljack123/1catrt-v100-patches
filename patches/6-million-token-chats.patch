@@ -1,0 +1,136 @@
+diff --git a/crates/onecat-models/src/qwen4_moe/buffers.rs b/crates/onecat-models/src/qwen4_moe/buffers.rs
+index 2793307..b65538a 100644
+--- a/crates/onecat-models/src/qwen4_moe/buffers.rs
++++ b/crates/onecat-models/src/qwen4_moe/buffers.rs
+@@ -579,7 +579,11 @@ pub(super) fn alloc_kv_and_gdn_caches(
+         let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+         Some((r, reserved))
+     };
+-    let mut budget = super::dflash2_ring::budget_with_ring_floor(&budget_args, draft_ring);
++    let mut budget = super::dflash2_ring::budget_for_host_backed_chats(
++        &budget_args,
++        plan.host_kv.active_sparse_enabled(),
++        draft_ring,
++    );
+     // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
+     // with context when a rank owns an independent per-sequence draft window.
+     let df_ring = draft_ring(budget.prefix_gdn_slots).filter(|&(r, reserved)| {
+diff --git a/crates/onecat-models/src/qwen4_moe/buffers_tests.rs b/crates/onecat-models/src/qwen4_moe/buffers_tests.rs
+index b38132b..11411e5 100644
+--- a/crates/onecat-models/src/qwen4_moe/buffers_tests.rs
++++ b/crates/onecat-models/src/qwen4_moe/buffers_tests.rs
+@@ -5,7 +5,9 @@
+ use onecat_plan::KvCodecKind;
+ 
+ use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget, required_moe_prepack_workspace_bytes};
+-use crate::qwen4_moe::dflash2_ring::{Layout, budget_with_ring_floor};
++use crate::qwen4_moe::dflash2_ring::{
++    Layout, budget_for_host_backed_chats, budget_with_ring_floor,
++};
+ 
+ #[test]
+ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
+@@ -615,3 +617,25 @@ fn the_plain_floor_stays_without_a_ring_or_without_room() {
+         }
+     }
+ }
++
++#[test]
++fn a_million_token_chat_keeps_saved_states_only_with_host_ram_behind_it() {
++    let ctx = 1_048_576;
++    let a = long_chat_args(ctx, 1_900);
++    let on_gpu = budget_for_host_backed_chats(&a, false, long_chat_ring(ctx));
++    assert_eq!(on_gpu.prefix_gdn_slots, 0);
++    let backed = budget_for_host_backed_chats(&a, true, long_chat_ring(ctx));
++    assert!(backed.prefix_gdn_slots >= 2);
++    assert!(
++        backed.avail_kv_bytes
++            >= onecat_plan::HOST_BACKED_KV_FLOOR_TOKENS / a.block_size
++                * (backed.total_per_block - a.df_kv_per_block)
++    );
++    // Where a full-length chat already leaves room for states, nothing changes.
++    let short = long_chat_args(65_536, 1_900);
++    let ring = || long_chat_ring(65_536);
++    assert_eq!(
++        budget_for_host_backed_chats(&short, true, ring()).prefix_gdn_slots,
++        budget_with_ring_floor(&short, ring()).prefix_gdn_slots
++    );
++}
+diff --git a/crates/onecat-models/src/qwen4_moe/dflash2_ring.rs b/crates/onecat-models/src/qwen4_moe/dflash2_ring.rs
+index 41e2309..b2352c7 100644
+--- a/crates/onecat-models/src/qwen4_moe/dflash2_ring.rs
++++ b/crates/onecat-models/src/qwen4_moe/dflash2_ring.rs
+@@ -231,6 +231,26 @@ pub(super) fn budget_with_ring_floor(
+     }
+ }
+ 
++/// Local change (1M chats, not upstream): a chat longer than the GPU pool runs on the host-backed
++/// pool, so a full-length floor only takes away the saved states, and every follow-up would reread
++/// the chat. When no state fits, the floor becomes `HOST_BACKED_KV_FLOOR_TOKENS`.
++pub(super) fn budget_for_host_backed_chats(
++    a: &Qwen4KvBudgetArgs,
++    host_backed: bool,
++    ring: impl Fn(usize) -> Option<(Layout, usize)>,
++) -> Qwen4KvBudgetResult {
++    let budget = budget_with_ring_floor(a, &ring);
++    let floor = onecat_plan::HOST_BACKED_KV_FLOOR_TOKENS;
++    if !host_backed || budget.prefix_gdn_slots > 0 || a.min_kv_tokens_for_ctx <= floor {
++        return budget;
++    }
++    let small = Qwen4KvBudgetArgs {
++        min_kv_tokens_for_ctx: floor,
++        ..*a
++    };
++    budget_with_ring_floor(&small, ring)
++}
++
+ fn physical(pool: &HybridGdnPool, slot: i32) -> Result<usize> {
+     let phys = pool.translate_slot(slot) as usize;
+     ensure!(
+diff --git a/crates/onecat-plan/src/host_kv_budget.rs b/crates/onecat-plan/src/host_kv_budget.rs
+index e00d671..05bab23 100644
+--- a/crates/onecat-plan/src/host_kv_budget.rs
++++ b/crates/onecat-plan/src/host_kv_budget.rs
+@@ -14,6 +14,9 @@ use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
+ 
+ const GIB: u64 = 1024 * 1024 * 1024;
+ const MIN_L1_HOT_BLOCKS: usize = 256;
++/// Local change (1M chats, not upstream): KV that stays on the GPU before saved prefix states are
++/// sized, for a `max_context` that only fits with host RAM behind the pool.
++pub const HOST_BACKED_KV_FLOOR_TOKENS: usize = 65_536;
+ /// Keep at least 40% of available KV VRAM as the GPU L1 hot pool so active sparse decode
+ /// maintains >95% hot-hit rates and generous zero-overhead Fast Path headroom.
+ const MAX_IDX_VRAM_FRACTION: f64 = 0.60;
+diff --git a/crates/onecat-plan/src/lib.rs b/crates/onecat-plan/src/lib.rs
+index fc63239..de9d1a3 100644
+--- a/crates/onecat-plan/src/lib.rs
++++ b/crates/onecat-plan/src/lib.rs
+@@ -41,6 +41,7 @@ pub use capacity::{
+ };
+ pub use config::{EngineConfig, KvCodecKind};
+ pub use host_kv_budget::{
++    HOST_BACKED_KV_FLOOR_TOKENS,
+     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
+     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
+ };
+diff --git a/crates/onecat-plan/src/qwen4_budget.rs b/crates/onecat-plan/src/qwen4_budget.rs
+index 286d7d8..922d6ba 100644
+--- a/crates/onecat-plan/src/qwen4_budget.rs
++++ b/crates/onecat-plan/src/qwen4_budget.rs
+@@ -323,6 +323,16 @@ fn evaluate_qwen4_single_with_usable(
+             (prefix_gdn_slots, prefix_gdn_budget_bytes) = (slots, bytes);
+         }
+     }
++    // Local change (1M chats, not upstream): mirror of `dflash2_ring::budget_for_host_backed_chats`.
++    let host_floor = crate::HOST_BACKED_KV_FLOOR_TOKENS;
++    if prefix_gdn_slots == 0
++        && config.hicache_cpu_gb > 0.0
++        && has_qsa_indexer
++        && config.max_context > host_floor
++    {
++        let blocks = host_floor.div_ceil(config.block_size) as u64 + 1;
++        (prefix_gdn_slots, prefix_gdn_budget_bytes) = prefix_slots_for(blocks * kv_block_bytes);
++    }
+     // On tight post-base VRAM (< 6 GiB, e.g. Flash-Next 32GB or 35B 16GB), charge the exact
+     // dynamic prefix budget so `plan` matches post-load `buffers.rs` within ~1%. On spacious
+     // hosts (>= 6 GiB, e.g. 35B 32GB), keep the 16-slot baseline charge in `gdn_state_bytes`.

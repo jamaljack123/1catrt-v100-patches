@@ -1,0 +1,208 @@
+diff --git a/crates/onecat-serve/src/anthropic.rs b/crates/onecat-serve/src/anthropic.rs
+index c5f79a8c4..d1aef0ebc 100644
+--- a/crates/onecat-serve/src/anthropic.rs
++++ b/crates/onecat-serve/src/anthropic.rs
+@@ -254,6 +254,14 @@ pub async fn anthropic_messages_handler(
+         .filter(|th| !th.kind.eq_ignore_ascii_case("disabled"))
+         .and_then(|th| th.budget_tokens)
+         .filter(|&b| b > 0);
++    let effort_word = req
++        .output_config
++        .as_ref()
++        .and_then(|c| c.effort.clone());
++    let thinking_off = req
++        .thinking
++        .as_ref()
++        .is_some_and(|th| th.kind.eq_ignore_ascii_case("disabled"));
+     let has_thinking = req.thinking.is_some();
+     let has_effort = req
+         .output_config
+@@ -413,6 +421,12 @@ pub async fn anthropic_messages_handler(
+             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+         }
+     };
++    let thinking_budget = crate::thinking_budget::effort_thinking_budget(
++        thinking_budget,
++        effort_word.as_deref(),
++        thinking_off,
++        max_tokens,
++    );
+     let token_mask: Option<Arc<dyn TokenMaskProvider>> = wrap_thinking_budget(
+         base_mask,
+         thinking_budget,
+diff --git a/crates/onecat-serve/src/openai.rs b/crates/onecat-serve/src/openai.rs
+index 5757dd484..76ea7150b 100644
+--- a/crates/onecat-serve/src/openai.rs
++++ b/crates/onecat-serve/src/openai.rs
+@@ -85,6 +85,13 @@ pub async fn chat_completions_handler(
+         return bad_request(guard, err);
+     }
+ 
++    let effort_word = req.reasoning_effort.clone().or_else(|| {
++        req.chat_template_kwargs
++            .as_ref()
++            .and_then(|k| k.get("reasoning_effort"))
++            .and_then(|v| v.as_str())
++            .map(str::to_owned)
++    });
+     let (enable_thinking, thinking_budget) = resolve_openai_thinking_controls(
+         req.enable_thinking,
+         req.thinking_token_budget,
+@@ -160,6 +167,12 @@ pub async fn chat_completions_handler(
+     if let Err(msg) = validate_kv_capacity(&state, prompt_len) {
+         return bad_request(guard, msg);
+     }
++    let thinking_budget = crate::thinking_budget::effort_thinking_budget(
++        thinking_budget,
++        effort_word.as_deref(),
++        enable_thinking == Some(false),
++        max_tokens,
++    );
+     let return_token_ids = req.return_token_ids.unwrap_or(false);
+     let mut sampling = build_sampling_params_with_defaults(
+         &state.default_sampling,
+diff --git a/crates/onecat-serve/src/responses.rs b/crates/onecat-serve/src/responses.rs
+index 672400b47..8f5d51f1f 100644
+--- a/crates/onecat-serve/src/responses.rs
++++ b/crates/onecat-serve/src/responses.rs
+@@ -397,6 +397,7 @@ pub async fn responses_handler(
+     }
+ 
+     let reasoning_effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
++    let effort_word = reasoning_effort.map(str::to_owned);
+     let (explicit_et, thinking_budget) = resolve_openai_thinking_controls(
+         reasoning_effort.map(|e| !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")),
+         req.thinking_token_budget,
+@@ -535,6 +536,12 @@ pub async fn responses_handler(
+         Ok(m) => m,
+         Err(err) => return responses_bad_request(guard, err),
+     };
++    let thinking_budget = crate::thinking_budget::effort_thinking_budget(
++        thinking_budget,
++        effort_word.as_deref(),
++        explicit_et == Some(false),
++        max_tokens,
++    );
+     let token_mask = wrap_thinking_budget(
+         base_mask,
+         thinking_budget,
+diff --git a/crates/onecat-serve/src/thinking_budget.rs b/crates/onecat-serve/src/thinking_budget.rs
+index 571148673..90a6f2c5d 100644
+--- a/crates/onecat-serve/src/thinking_budget.rs
++++ b/crates/onecat-serve/src/thinking_budget.rs
+@@ -335,6 +335,115 @@ impl TokenMaskProvider for ThinkingBudgetMask {
+     }
+ }
+ 
++/// A thinking limit per effort level for every app, from the environment.
++/// `ONECAT_EFFORT_BUDGETS="low=3000,medium=8000,high=16000,xhigh=32000"` switches it on; unset, nothing changes.
++/// `ONECAT_EFFORT_DEFAULT` is the level of a request that names none (else `xhigh`); `ONECAT_EFFORT_CEILING` is the most any request gets.
++pub struct EffortBudgets {
++    table: Vec<(String, usize)>,
++    default: String,
++    ceiling: Option<usize>,
++}
++
++impl EffortBudgets {
++    pub fn parse(table: &str, default: Option<&str>, ceiling: Option<&str>) -> Option<Self> {
++        let table: Vec<(String, usize)> = table
++            .split(',')
++            .filter_map(|kv| {
++                let (k, v) = kv.split_once('=')?;
++                Some((k.trim().to_ascii_lowercase(), v.trim().parse().ok()?))
++            })
++            .collect();
++        if table.is_empty() {
++            return None;
++        }
++        let mut me = Self {
++            table,
++            default: default.filter(|d| !d.is_empty()).unwrap_or("xhigh").to_ascii_lowercase(),
++            ceiling: None,
++        };
++        me.ceiling = ceiling.filter(|c| !c.is_empty()).and_then(|c| me.level(c));
++        Some(me)
++    }
++
++    fn level(&self, word: &str) -> Option<usize> {
++        let word = word.trim().to_ascii_lowercase();
++        let word = match word.as_str() {
++            "none" | "off" | "minimal" => "low",
++            "med" => "medium",
++            "max" | "maximum" => "xhigh",
++            w => w,
++        };
++        self.table.iter().find(|(k, _)| k == word).map(|&(_, v)| v)
++    }
++
++    /// The request's own limit, else its level's; never above the ceiling, and small enough that the answer keeps room in `room` tokens.
++    pub fn apply(
++        &self,
++        own: Option<usize>,
++        effort: Option<&str>,
++        thinking_off: bool,
++        room: usize,
++    ) -> Option<usize> {
++        let word = if thinking_off { "low" } else { effort.unwrap_or(&self.default) };
++        let mut n = own.filter(|&b| b > 0).or_else(|| self.level(word)).or_else(|| self.level(&self.default))?;
++        if let Some(c) = self.ceiling {
++            n = n.min(c);
++        }
++        let reserve = (room / 4).max(1024).min(room / 2);
++        Some(n.min(room.saturating_sub(reserve)).max(1))
++    }
++}
++
++/// [`EffortBudgets::apply`] with the table from the environment; without one the request's own limit is returned as it is.
++pub fn effort_thinking_budget(
++    own: Option<usize>,
++    effort: Option<&str>,
++    thinking_off: bool,
++    room: usize,
++) -> Option<usize> {
++    static TABLE: std::sync::OnceLock<Option<EffortBudgets>> = std::sync::OnceLock::new();
++    let table = TABLE.get_or_init(|| {
++        let var = |k: &str| std::env::var(k).ok();
++        EffortBudgets::parse(
++            &var("ONECAT_EFFORT_BUDGETS")?,
++            var("ONECAT_EFFORT_DEFAULT").as_deref(),
++            var("ONECAT_EFFORT_CEILING").as_deref(),
++        )
++    });
++    let Some(t) = table else { return own };
++    let n = t.apply(own, effort, thinking_off, room);
++    eprintln!(
++        "[effort] level={} own_limit={} room={room} thinking_limit={}",
++        effort.unwrap_or("not named"),
++        own.unwrap_or(0),
++        n.unwrap_or(0)
++    );
++    n
++}
++
++#[cfg(test)]
++mod effort_tests {
++    use super::EffortBudgets;
++
++    #[test]
++    fn effort_budgets_per_level_ceiling_and_room() {
++        let spec = "low=3000,medium=8000,high=16000,xhigh=32000";
++        let t = EffortBudgets::parse(spec, None, None).unwrap();
++        for (e, n) in [("low", 3000), ("medium", 8000), ("high", 16000), ("xhigh", 32000), ("max", 32000), ("none", 3000), ("odd", 32000)] {
++            assert_eq!(t.apply(None, Some(e), false, 60_000), Some(n), "{e}");
++        }
++        assert_eq!(t.apply(None, None, false, 60_000), Some(32000));
++        assert_eq!(t.apply(None, None, true, 60_000), Some(3000));
++        assert_eq!(t.apply(Some(100), Some("high"), false, 60_000), Some(100));
++        assert_eq!(t.apply(None, Some("xhigh"), false, 20_000), Some(15_000));
++        assert_eq!(t.apply(None, Some("medium"), false, 1000), Some(500));
++        let c = EffortBudgets::parse(spec, None, Some("low")).unwrap();
++        assert_eq!(c.apply(None, Some("high"), false, 60_000), Some(3000));
++        assert_eq!(c.apply(Some(9000), None, false, 60_000), Some(3000));
++        assert!(EffortBudgets::parse("", None, None).is_none());
++    }
++}
++
+ /// Resolves `(enable_thinking, thinking_budget)` for OpenAI `/v1/chat/completions`, honoring
+ /// `enable_thinking`, `thinking_token_budget` (aliases `thinking_budget` / `max_thinking_tokens`),
+ /// and optional Anthropic-style `thinking: { type, budget_tokens }` (#1862).
